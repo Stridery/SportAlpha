@@ -1,0 +1,68 @@
+"""Kalshi RSA-PSS request signing for the WebSocket handshake.
+
+Signature message = timestamp_ms + "GET" + "/trade-api/ws/v2", signed with the
+account's RSA private key. Headers must be regenerated on every (re)connect
+because the timestamp is part of the signed payload.
+"""
+from __future__ import annotations
+
+import base64
+import time
+
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding
+
+WS_PATH = "/trade-api/ws/v2"
+
+
+def _parse_private_key(text: str):
+    """Parse an RSA private key from text.
+
+    Accepts PEM (PKCS#1 "BEGIN RSA PRIVATE KEY" or PKCS#8 "BEGIN PRIVATE KEY")
+    and, as a fallback, a bare base64-encoded DER body with no PEM header.
+    Tolerates surrounding quotes and literal "\\n" escapes (from pasting into .env).
+    """
+    text = text.strip().replace("\\n", "\n")
+    if len(text) >= 2 and text[0] in "\"'" and text[-1] == text[0]:
+        text = text[1:-1].strip()
+    if "-----BEGIN" in text:
+        return serialization.load_pem_private_key(text.encode(), password=None)
+    der = base64.b64decode("".join(text.split()))
+    return serialization.load_der_private_key(der, password=None)
+
+
+def load_private_key(path: str):
+    """Load an RSA private key from a file (extension-agnostic: .pem, .txt, ...)."""
+    with open(path, "rb") as f:
+        return _parse_private_key(f.read().decode("utf-8", "ignore"))
+
+
+def resolve_private_key(inline_pem, path):
+    """Prefer an inline PEM string (KALSHI_PRIVATE_KEY); else read from a file path."""
+    if inline_pem:
+        return _parse_private_key(inline_pem)
+    if path:
+        return load_private_key(path)
+    raise ValueError("no Kalshi private key provided (set KALSHI_PRIVATE_KEY or KALSHI_PRIVATE_KEY_PATH)")
+
+
+def _sign(private_key, message: str) -> str:
+    signature = private_key.sign(
+        message.encode("utf-8"),
+        padding.PSS(
+            mgf=padding.MGF1(hashes.SHA256()),
+            salt_length=padding.PSS.DIGEST_LENGTH,
+        ),
+        hashes.SHA256(),
+    )
+    return base64.b64encode(signature).decode("utf-8")
+
+
+def ws_headers(access_key: str, private_key) -> dict:
+    ts = str(int(time.time() * 1000))
+    signature = _sign(private_key, ts + "GET" + WS_PATH)
+    return {
+        "KALSHI-ACCESS-KEY": access_key,
+        "KALSHI-ACCESS-SIGNATURE": signature,
+        "KALSHI-ACCESS-TIMESTAMP": ts,
+    }

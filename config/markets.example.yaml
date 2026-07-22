@@ -1,0 +1,18 @@
+# One pair. Both legs must represent the SAME outcome (use invert:true on a leg
+# whose raw price is the OTHER side -> code uses 1 - price).
+# Kalshi ticker: from the game's /events?with_nested_markets=true
+# Poly slug:     python scripts/find_poly_slug.py <event_id_or_slug>
+
+strategy:
+  name: hedge
+  # Log a hedge-arb record when both legs together cost < max_cost.
+  # 0.95 leaves ~5c for fees+profit; lower = stricter.
+  max_cost: 0.95
+
+pairs:
+  - name: LV_win
+    outcome: "Las Vegas wins"
+    kalshi_market_ticker: KXWNBAGAME-26JUL20LVTOR-LV
+    kalshi_invert: false
+    poly_market_slug: "aec-wnba-lv-tor-2026-07-20"
+    poly_invert: false        # Poly price already = P(Las Vegas); set true to flip

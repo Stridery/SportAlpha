@@ -1,0 +1,16 @@
+# One pair. Both legs must represent the SAME outcome (use invert:true on a leg
+# whose raw price is the OTHER side -> code uses 1 - price).
+# Kalshi ticker: from the game's /events?with_nested_markets=true
+# Poly slug:     python scripts/find_poly_slug.py <event_id_or_slug>
+
+strategy:
+  name: hedge
+  max_cost: 0.95
+
+pairs:
+  - name: gsv_win
+    outcome: "gsv wins"
+    kalshi_market_ticker: KXUCLSPREAD-26JUL22EGRCEL-EGR2
+    kalshi_invert: false
+    poly_market_slug: "tsc-ucl-omo-kai-2026-07-22-2pt5"
+    poly_invert: false
