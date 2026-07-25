@@ -54,14 +54,71 @@ def _sweep(A, B, max_cost):
     return sh, profit, worst
 
 
+def _depth(ladder, other_best, max_cost) -> float:
+    """Hedgeable depth on one venue: total shares on `ladder` (buy ladder, price
+    ASC) whose price, paired against the cheapest price on the OTHER venue, still
+    costs < max_cost. A liquidity gauge — "how many shares does this side offer at
+    prices that could still form a profitable hedge" — independent of the sweep."""
+    if other_best is None:
+        return 0.0
+    tot = 0.0
+    for price, size in ladder:
+        if price + other_best >= max_cost:
+            break            # ladder is sorted asc; no deeper level can qualify
+        tot += size
+    return tot
+
+
+def _worst_price(ladder, qty) -> float:
+    """Highest price level touched buying `qty` shares up `ladder` (price ASC) —
+    i.e. the limit price this leg would need to fill `qty`."""
+    if not ladder:
+        return None
+    rem = qty
+    price = ladder[0][0]
+    for pr, sz in ladder:
+        price = pr
+        rem -= sz
+        if rem <= 1e-9:
+            break
+    return price
+
+
 class HedgeArb:
     kind = "hedge"
 
-    def __init__(self, max_cost: float = 0.95):
+    def __init__(self, max_cost: float = 0.95, kalshi_depth_multiple: float = 3.0,
+                 min_shares: float = 50.0):
         self.max_cost = float(max_cost)
+        # Execution plan: fire the SLOW leg (Poly) first; only once it fills do we
+        # complete the hedge on the FAST leg (Kalshi). Fire only when the Kalshi
+        # (second) leg shows at least this many times the trade size in hedgeable
+        # depth, so the leg we race to complete — while already exposed on Poly —
+        # reliably fills despite latency and book movement.
+        self.kalshi_depth_multiple = float(kalshi_depth_multiple)
+        # Absolute floor on the executable trade size — a ratio alone is meaningless
+        # at tiny volume (3 sh vs 9 sh passes 3x but is pointless).
+        self.min_shares = float(min_shares)
 
     def observe(self, state, now: float) -> None:
         pass
+
+    def _combo(self, k_leg, K, p_leg, P):
+        """Assess one combo. K = Kalshi buy ladder, P = Poly buy ladder, both
+        price-ASC. Poly is the first leg (size = executable `sh`); Kalshi is the
+        second. Returns a candidate tuple, or None if it fails the sweep or the
+        Kalshi second-leg depth buffer."""
+        sh, profit, worst = _sweep(K, P, self.max_cost)   # executable both-legs size
+        if sh < self.min_shares:
+            return None   # too small to bother (kills the "only a few shares" case)
+        # Poly (first leg) already covers `sh` — it's part of the matched min.
+        # Gate on the Kalshi (second/completion leg) hedgeable depth vs `sh`.
+        k_depth = _depth(K, P[0][0] if P else None, self.max_cost)
+        if k_depth < self.kalshi_depth_multiple * sh:
+            return None
+        ratio = k_depth / sh
+        return (p_leg, P[0][0], _worst_price(P, sh), k_leg, K[0][0], _worst_price(K, sh),
+                sh, profit, worst, k_depth, ratio)
 
     def evaluate(self, state, now: float):
         k, p = state.kalshi, state.poly
@@ -77,20 +134,24 @@ class HedgeArb:
             return None
         cands = []
         if g1:  # buy Kalshi outcome (asks) + Poly inverse (from bids); sort on demand
-            A = sorted(k.asks)                        # buy Kalshi YES ladder
-            B = _inv(sorted(p.bids, reverse=True))    # buy Poly NO ladder
-            s, pr, w = _sweep(A, B, self.max_cost)
-            if s > 0:
-                cands.append(("Kalshi YES", A[0][0], "Poly NO", B[0][0], s, pr, w))
+            K = sorted(k.asks)                        # buy Kalshi YES ladder
+            P = _inv(sorted(p.bids, reverse=True))    # buy Poly NO ladder
+            c = self._combo("Kalshi YES", K, "Poly NO", P)
+            if c:
+                cands.append(c)
         if g2:  # buy Kalshi inverse (from bids) + Poly outcome (asks)
-            A = _inv(sorted(k.bids, reverse=True))    # buy Kalshi NO ladder
-            B = sorted(p.asks)                        # buy Poly YES ladder
-            s, pr, w = _sweep(A, B, self.max_cost)
-            if s > 0:
-                cands.append(("Kalshi NO", A[0][0], "Poly YES", B[0][0], s, pr, w))
+            K = _inv(sorted(k.bids, reverse=True))    # buy Kalshi NO ladder
+            P = sorted(p.asks)                        # buy Poly YES ladder
+            c = self._combo("Kalshi NO", K, "Poly YES", P)
+            if c:
+                cands.append(c)
         if not cands:
             return None
-        leg1, a1, leg2, a2, sh, pr, worst = max(cands, key=lambda c: c[5])  # most profit
-        label = (f"buy {leg1} @{a1:.3f} + buy {leg2} @{a2:.3f} = {a1 + a2:.3f} | "
-                 f"{sh:.0f} shares, profit=${pr:.2f}, marginal_cost≤{worst:.3f}")
-        return Opportunity("hedge", state.pair, round(pr, 3), round(sh), label)
+        (p_leg, p0, p_limit, k_leg, k0, k_limit,
+         sh, pr, worst, k_depth, ratio) = max(cands, key=lambda c: c[6])  # most profit
+        plan = {"poly_side": p_leg, "poly_price": p0, "poly_limit": p_limit,
+                "kalshi_side": k_leg, "kalshi_shares": sh, "kalshi_limit": k_limit}
+        label = (f"buy {p_leg} @{p0:.3f} [1st] + buy {k_leg} @{k0:.3f} [2nd] = {p0 + k0:.3f} | "
+                 f"size={sh:.0f} sh, kalshi_depth={k_depth:.0f} sh ({ratio:.1f}x), "
+                 f"profit=${pr:.2f}, marginal_cost≤{worst:.3f}")
+        return Opportunity("hedge", state.pair, round(pr, 3), round(sh), label, plan=plan)

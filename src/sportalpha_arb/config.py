@@ -26,6 +26,15 @@ class AppConfig:
     pairs: list[Pair]
     strategy_name: str = "hedge"
     max_cost: float = 0.95   # hedge: fire when the two legs together cost < this
+    # hedge: fire only when the Kalshi (second/completion leg) hedgeable depth is
+    # >= this multiple of the trade size, so the leg we complete after committing
+    # the slow Poly first leg reliably fills.
+    kalshi_depth_multiple: float = 3.0
+    # hedge: minimum executable trade size (shares) to bother firing. Kills tiny
+    # opportunities where a ratio alone is meaningless (3 sh vs 9 sh passes 3x but
+    # is pointless). With the multiple above, this also floors the absolute Kalshi
+    # cushion at min_shares * multiple.
+    min_shares: float = 50.0
 
 
 @dataclass
@@ -88,6 +97,8 @@ def load_config(path: str) -> AppConfig:
         pairs=pairs,
         strategy_name=strat.get("name", "hedge"),
         max_cost=float(strat.get("max_cost", 0.95)),
+        kalshi_depth_multiple=float(strat.get("kalshi_depth_multiple", 3.0)),
+        min_shares=float(strat.get("min_shares", 50.0)),
     )
 
 

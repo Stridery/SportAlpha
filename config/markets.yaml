@@ -5,12 +5,43 @@
 
 strategy:
   name: hedge
-  max_cost: 0.95
+  max_cost: 0.9
+  kalshi_depth_multiple: 2
+  # minimum executable trade size (shares); with the 3x above, floors Kalshi
+  # depth at min_shares*3 (=150). Kills tiny opportunities a ratio can't.
+  min_shares: 30
 
 pairs:
-  - name: gsv_win
-    outcome: "gsv wins"
-    kalshi_market_ticker: KXUCLSPREAD-26JUL22EGRCEL-EGR2
+  - name: tigre
+    outcome: "tigre"
+    kalshi_market_ticker: KXARGPREMDIVGAME-26JUL25RCUTIG-TIG
     kalshi_invert: false
-    poly_market_slug: "tsc-ucl-omo-kai-2026-07-22-2pt5"
+    poly_market_slug: "atc-lpa-aae-tig-2026-07-25-tig"
     poly_invert: false
+
+  - name: cuarto
+    outcome: "cuarto"
+    kalshi_market_ticker: KXARGPREMDIVGAME-26JUL25RCUTIG-RCU
+    poly_market_slug: "atc-lpa-aae-tig-2026-07-25-aae"
+    poly_invert: false
+
+
+  - name: over
+    outcome: "over"
+    kalshi_market_ticker: KXARGPREMDIVTOTAL-26JUL25RCUTIG-2
+    poly_market_slug: "tsc-lpa-aae-tig-2026-07-25-1pt5"
+    poly_invert: false
+
+  - name: juve
+    outcome: "juve"
+    kalshi_market_ticker: KXCLUBFGAME-26JUL25STAJUV-JUV
+    poly_market_slug: "atc-clbf-slt-juv-2026-07-25-juv"
+    poly_invert: false
+
+  - name: juveover
+    outcome: "juveover"
+    kalshi_market_ticker: KXCLUBFTOTAL-26JUL25STAJUV-3
+    poly_market_slug: "tsc-clbf-slt-juv-2026-07-25-2pt5"
+    poly_invert: false
+
+

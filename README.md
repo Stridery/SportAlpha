@@ -106,5 +106,6 @@ asc-	让分 spread	asc-wnba-lv-tor-2026-07-20-neg-11pt5(-11.5)
 tsc-	大小分 total	tsc-wnba-lv-tor-2026-07-20-184pt5(o/u 184.5)
 tec-
 
-
+source venv/bin/activate
 python scripts/find_poly_slug.py 
+python scripts/collect.py --config config/markets.yaml --quiet --minutes 120

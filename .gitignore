@@ -11,6 +11,9 @@ data/
 *.pem
 secrets/
 
+# Run logs (collect.py writes timestamped files here)
+logs/
+
 # OS / editor
 .DS_Store
 .idea/

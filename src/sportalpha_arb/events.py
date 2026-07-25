@@ -56,3 +56,7 @@ class Opportunity:
     edge: float               # total profit ($)
     shares: Optional[float]   # total executable size across all edge-positive levels
     label: str                # human-readable combo + prices/shares
+    # execution plan for the winning combo (None for detectors that don't trade).
+    # Consumed by the two-leg dry-run simulation and, later, real ordering. Keys:
+    #   poly_side, poly_price, poly_limit, kalshi_side, kalshi_shares, kalshi_limit.
+    plan: Optional[dict] = None
