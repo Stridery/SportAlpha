@@ -1,6 +1,4 @@
 # Python 3.10+ required (polymarket-us SDK).
-websockets>=13         # new asyncio client; used by us both and the Polymarket US SDK
 cryptography>=42.0     # Kalshi RSA-PSS request signing
-polymarket-us          # official Polymarket US SDK (pulls in pynacl, httpx)
-PyYAML>=6.0            # hand-edited market config
+polymarket-us          # official Polymarket US SDK (pulls in pynacl, httpx, websockets)
 python-dotenv>=1.0     # load venue creds from .env

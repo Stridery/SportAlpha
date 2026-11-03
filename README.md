@@ -1,111 +1,115 @@
-# SportAlpha — latency-arb test harness (Kalshi ↔ Polymarket US)
+# SportAlpha: single-venue mispricing scanners (Kalshi / Polymarket US)
 
-Read-only harness to check whether **Kalshi** and **Polymarket US** show price
-inconsistencies on the same sports outcome — the precondition for any
-cross-venue latency arbitrage. It does **not** place orders. Execution and
-latency measurement come later, only if a real window shows up.
+These are read-only scanners. They look for mispriced sports markets on **Kalshi**
+and **Polymarket US** (`api.polymarket.us`, the CFTC-regulated venue), checking
+each venue on its own. Nothing here places orders.
 
-> Both venues are the **US** ones (Kalshi, and `api.polymarket.us` — the
-> CFTC-regulated Polymarket, NOT international). Data must match where you'd
-> actually trade.
+> Earlier versions of this repo tried Kalshi ↔ Poly hedge arbitrage. That was
+> dropped because the Poly US feed lags and can't be trusted. The hedge code is
+> still in git history (`e12ecdf`), and a snapshot of its last uncommitted state
+> is in `logs/hedge-code-backup-20261103.tar.gz`.
 
-## What it does now
+## Scanners
 
-- Connects to both venues' **market-data WebSockets** for ONE hand-picked pair.
-- Stamps every event with **one shared clock** (single process) so Kalshi vs
-  Poly timing is directly comparable for lead-lag.
-- Normalizes both sides to an implied probability in `[0,1]`.
-- Runs a pluggable **strategy** (first one: `divergence`) that flags a
-  *crossable* inconsistency (buy cheap venue's ask, sell rich venue's bid).
-- Logs everything to JSONL for offline analysis.
+### 1. Newly opened markets: `scripts/new_markets.py`
+
+This shows what just opened, as **two tables**. Both are grouped by category:
+Sports (by sport), Politics/Elections, Entertainment, Crypto, Financials, ...
+
+1. **New events** (`logs/new_events-<time>.csv`): games or events listed for the
+   first time. "First time" means the earliest market of the whole event opened
+   inside the window. One row per event, with its market types listed.
+2. **Added markets** (`logs/added_markets-<time>.csv`): older events that just
+   got a new market type, such as BTTS, totals, spreads, in-play lines or
+   goalscorers. One row per event × market type, not one row per option. Each
+   row also shows when the event was first listed (`game_opened`).
+
+Notes:
+- **Timestamps:** Kalshi markets use `open_time`; Poly markets use `createdAt`.
+- **When an event was first listed:** Poly uses the event's `createdAt`.
+  Kalshi uses the earliest `open_time` across the event's markets and its game's
+  main (winner) event.
+- **Game start time:** Poly gives the game start. Kalshi's comes from the
+  milestones API; when that's missing, the expiration time is shown with a `~`.
+- **LIVE** marks games that already started; `--hide-live` drops them.
+- **Arb flag:** for mutually exclusive events, Σask < 1 is flagged as a
+  model-free arb, before fees.
+- **CSV files:** both are always written. The terminal shows counts per
+  table, and prints a table's rows when it has at most `--print-max` of them
+  (default 40; `0` = never). With `--watch`, new rows are appended to the same
+  two files.
+
+```bash
+python scripts/new_markets.py                              # everything, last 60 min
+python scripts/new_markets.py --since 30 --category soccer --hide-live
+python scripts/new_markets.py --category politics elections
+python scripts/new_markets.py --watch 60                   # re-poll, append unseen rows
+```
+
+### 2. Soccer derivative fair-pricer: `scripts/soccer_fair.py`
+
+For each upcoming game on each venue:
+
+1. Take that venue's own main markets as the truth. These are the 3-way result
+   (mid prices with the vig removed) and one full-match total line. The line is
+   the most-traded one whose mid is between 30c and 70c.
+2. Fit a Dixon-Coles goal model to them. It has three parameters: goal rates
+   λ1 and λ2, and ρ, a correction for low scores.
+3. Price every derivative market the venue lists from that model, then compare
+   with the book.
+
+The derivatives covered are totals, team totals, handicaps, BTTS, correct
+score, first to score, and their 1st- and 2nd-half versions.
+
+Edge is the per-contract profit after the taker fee, on the better side:
+
+- Buy YES at the ask: `fair − ask − fee`.
+- Buy NO at `1 − bid`: `bid − fair − fee`.
+
+```bash
+python scripts/soccer_fair.py                         # both venues, next 48h, summary
+python scripts/soccer_fair.py --game arsenal          # full table (fair prob + odds) for matching games
+python scripts/soccer_fair.py --all --csv logs/fair.csv
+```
+
+The model lives in `src/sportalpha_arb/soccer_model.py`. It is pure Python, so
+the scanners don't need numpy or scipy.
+
+Caveats:
+- **Half-time markets aren't calibrated yet.** The 1st- and 2nd-half rows
+  depend on `--half`, the share of goals scored in the 1st half (default 0.45).
+- **The Poly fee formula is assumed.** The code treats it as
+  `feeCoefficient × p(1−p)`. The Kalshi fee is `0.07 × fee_multiplier × p(1−p)`,
+  which Kalshi rounds up to the cent.
 
 ## Layout
 
 ```
-config/markets.example.yaml     # copy to markets.yaml, hand-fill ONE pair
+scripts/
+  new_markets.py   # filter 1: just-opened markets
+  soccer_fair.py   # filter 2: soccer derivative fair-pricer
 src/sportalpha_arb/
-  clock.py        # single unified timestamp source
-  events.py       # BookTop / PairState / Signal
-  sinks.py        # async JSONL writer
-  config.py       # load YAML config + venue creds from .env
-  kalshi_auth.py  # Kalshi RSA-PSS WS signing
-  kalshi_ws.py    # Kalshi market-data client (orderbook -> BookTop)
-  poly_us_ws.py   # Polymarket US client (wraps official SDK -> BookTop)
-  strategy/
-    base.py       # Strategy ABC (on_update -> Signals); read-only
-    divergence.py # first strategy: crossable price inconsistency
-  runner.py       # wires clients -> state -> strategy -> sinks
-scripts/collect.py  # entrypoint
+  soccer_model.py  # Dixon-Coles fit + derivative pricing
+  clients.py       # venue setup + small parsing helpers shared by the scripts
+  kalshi_rest.py   # throttled / retrying / signed Kalshi REST GET
+  kalshi_auth.py   # Kalshi RSA-PSS request signing
+  poly_rest.py     # throttle + 429 retry around Poly SDK calls
+  config.py        # venue credentials from .env
 ```
 
-Add a strategy by subclassing `Strategy`, registering it in
-`strategy/__init__.py::STRATEGIES`, then set `strategy.name` in the config.
+## Setup
 
-## Requirements
+You need **Python 3.10+**. Then run `pip install -r requirements.txt` inside
+`venv/`.
 
-- **Python 3.10+** (the `polymarket-us` SDK requires it).
-- `pip install -r requirements.txt`
+Copy `.env.example` to `.env`. **Both venues need a key**, because the Poly US
+SDK signs even read-only requests.
 
-## Credentials (BOTH venues need one)
+- **Kalshi:** an API key ID plus an RSA private key. Use `KALSHI_ENV=prod`,
+  because demo odds aren't real-time. Public endpoints work without a key, but
+  the rate limit is lower.
+- **Polymarket US:** the API key of a KYC'd account (Ed25519). Set
+  `POLYMARKET_KEY_ID`, the base64 `POLYMARKET_SECRET_KEY`, and
+  `POLYMARKET_ENV=prod`.
 
-Unlike international Polymarket, the US SDK signs even the read-only market feed,
-so **both** venues require a key. Copy `.env.example` -> `.env`:
-
-- **Kalshi**: create an API key (RSA keypair) in your account; save the private
-  key to `secrets/kalshi_private_key.pem`, put the key id in `.env`. Use
-  `KALSHI_ENV=demo` while testing.
-- **Polymarket US**: needs a **KYC'd** Polymarket US account; create an API key
-  (Ed25519). Put `POLYMARKET_KEY_ID` and the base64 `POLYMARKET_SECRET_KEY` in
-  `.env`.
-
-`.env` and `secrets/` are gitignored — never commit keys.
-
-## Pick a game & fill the config
-
-1. **Kalshi**: find the game's markets, e.g.
-   `GET /events?series_ticker=KXEPLGAME&status=open&with_nested_markets=true`
-   → copy the `market_ticker` for the outcome you want (e.g. home win).
-2. **Polymarket US**: list markets via the SDK / `api.polymarket.us` (grouped by
-   `eventSlug`) → take the `slug` of the market whose `outcome` is the SAME thing.
-3. Put both in `config/markets.yaml` as one pair. **Verify they mean the same
-   outcome** (Kalshi soccer is 3-way; match the exact outcome).
-
-## Run
-
-```bash
-python scripts/collect.py --config config/markets.yaml --minutes 180
-# single-leg debugging:
-python scripts/collect.py --config config/markets.yaml --kalshi-only --minutes 5
-python scripts/collect.py --config config/markets.yaml --poly-only  --minutes 5
-```
-
-Output lands in `data/runs/<timestamp>/`.
-
-## FIRST-RUN CHECK (important)
-
-Venue wire formats/units drift. On the first live run, eyeball `raw_kalshi.jsonl`
-and `raw_poly.jsonl` and confirm the assumptions (flagged `WIRE-FORMAT NOTE` /
-comments in the clients):
-- Kalshi orderbook prices in **cents** (`_to_prob` also tolerates dollars).
-- Polymarket US `bestBid`/`bestAsk` come as `{"value","currency"}`; we treat the
-  value as USD == probability in `[0,1]`.
-If a field differs, fix the one client and rerun — raw logs mean no data is lost.
-
-## Reading the output
-
-- `ticks.jsonl` — normalized top-of-book per update (both venues, shared clock).
-  Line up the two series on `recv_ts` for lead-lag.
-- `signals.jsonl` — moments a crossable gap (`best_edge >= edge_threshold`)
-  appeared, with direction and both books. `mid_gap` (kalshi−poly) is included.
-
-
-
-
-aec-	moneyline(胜负)	aec-wnba-lv-tor-2026-07-20(outcomes: Aces/Toronto)
-asc-	让分 spread	asc-wnba-lv-tor-2026-07-20-neg-11pt5(-11.5)
-tsc-	大小分 total	tsc-wnba-lv-tor-2026-07-20-184pt5(o/u 184.5)
-tec-
-
-source venv/bin/activate
-python scripts/find_poly_slug.py 
-python scripts/collect.py --config config/markets.yaml --quiet --minutes 120
+`.env` and `secrets/` are gitignored. Never commit keys.

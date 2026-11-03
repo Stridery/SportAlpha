@@ -1,8 +1,8 @@
-"""Kalshi RSA-PSS request signing for the WebSocket handshake.
+"""Kalshi RSA-PSS request signing for REST calls.
 
-Signature message = timestamp_ms + "GET" + "/trade-api/ws/v2", signed with the
-account's RSA private key. Headers must be regenerated on every (re)connect
-because the timestamp is part of the signed payload.
+Signature message = timestamp_ms + METHOD + PATH, signed with the account's RSA
+private key. Headers are regenerated per request because the timestamp is part of
+the signed payload.
 """
 from __future__ import annotations
 
@@ -11,9 +11,6 @@ import time
 
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding
-
-WS_PATH = "/trade-api/ws/v2"
-
 
 def _parse_private_key(text: str):
     """Parse an RSA private key from text.
@@ -58,11 +55,17 @@ def _sign(private_key, message: str) -> str:
     return base64.b64encode(signature).decode("utf-8")
 
 
-def ws_headers(access_key: str, private_key) -> dict:
+def _access_headers(access_key: str, private_key, method: str, path: str) -> dict:
+    """Kalshi request headers: sign (timestamp_ms + METHOD + PATH). PATH is the URL
+    path only — no host, no query string."""
     ts = str(int(time.time() * 1000))
-    signature = _sign(private_key, ts + "GET" + WS_PATH)
     return {
         "KALSHI-ACCESS-KEY": access_key,
-        "KALSHI-ACCESS-SIGNATURE": signature,
+        "KALSHI-ACCESS-SIGNATURE": _sign(private_key, ts + method + path),
         "KALSHI-ACCESS-TIMESTAMP": ts,
     }
+
+
+def rest_headers(access_key: str, private_key, method: str, path: str) -> dict:
+    """Signed headers for a Kalshi REST request (higher per-account rate limit)."""
+    return _access_headers(access_key, private_key, method, path)
