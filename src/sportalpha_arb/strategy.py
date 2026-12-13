@@ -28,6 +28,7 @@ class StrategyConfig:
     max_price: float = 0.90             # ceiling for last price (max side buy px = max_price - 0.05)
     min_level_size: float = 1.0         # ignore fractional dust levels < 1 share
     min_outbid_notional: float = 10.0   # only reprice if competing bids strictly ahead total >= $10
+    min_last_discount: float = 0.06     # side buy price must be at least 6c below side's last trade
     empty_bid_offset: float = 0.20      # when side bid is empty: opposite_ask - 0.20
     empty_bid_last_discount: float = 0.05  # when side bid is empty: also <= side_last - 0.05
 
@@ -59,7 +60,7 @@ def _yes_bid_allowed(yes_px: float, eff_ask: float, last: float | None, cfg: Str
         return False
     if eff_ask - yes_px < cfg.min_spread - 1e-9:
         return False
-    if last is not None and yes_px > last + 1e-9:
+    if last is not None and yes_px > last - cfg.min_last_discount + 1e-9:
         return False
     return True
 
@@ -72,8 +73,8 @@ def _no_bid_allowed(yes_ask_px: float, eff_bid: float, last: float | None, cfg: 
         return False
     if yes_ask_px - eff_bid < cfg.min_spread - 1e-9:
         return False
-    # no_px <= no_last (1 - last)  <=>  yes_ask_px >= last
-    if last is not None and yes_ask_px < last - 1e-9:
+    # no_px <= no_last - min_last_discount  <=>  yes_ask_px >= last + min_last_discount
+    if last is not None and yes_ask_px < last + cfg.min_last_discount - 1e-9:
         return False
     return True
 
@@ -221,7 +222,7 @@ def decide_market(
                     if yes_eff_ask < 0.99:
                         anchors.append(yes_eff_ask - cfg.empty_bid_offset)
                     if book.last is not None:
-                        anchors.append(book.last - cfg.empty_bid_last_discount)
+                        anchors.append(book.last - max(cfg.empty_bid_last_discount, cfg.min_last_discount))
                     target = round(min(anchors), 2) if anchors else None
                 if target is not None and _yes_bid_allowed(target, yes_eff_ask, book.last, cfg):
                     qty = int(budget / target)
@@ -280,7 +281,7 @@ def decide_market(
                     if no_eff_bid > 0.01:
                         anchors.append(no_eff_bid + cfg.empty_bid_offset)
                     if book.last is not None:
-                        anchors.append(book.last + cfg.empty_bid_last_discount)
+                        anchors.append(book.last + max(cfg.empty_bid_last_discount, cfg.min_last_discount))
                     target_yes_ask = round(max(anchors), 2) if anchors else None
                 if target_yes_ask is not None and _no_bid_allowed(target_yes_ask, no_eff_bid, book.last, cfg):
                     no_cost = round(1.0 - target_yes_ask, 4)

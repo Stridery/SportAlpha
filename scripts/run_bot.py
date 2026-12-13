@@ -289,6 +289,7 @@ def main():
     ap.add_argument("--max-hours", type=float, default=720.0, help="max hours to event in scan (default 720)")
     ap.add_argument("--min-level-size", type=float, default=1.0, help="ignore dust levels below this size (default 1.0)")
     ap.add_argument("--min-outbid-notional", type=float, default=10.0, help="only reprice if bids above us total >= this USD (default 10)")
+    ap.add_argument("--min-last-discount", type=float, default=0.06, help="buy price must be at least this far below last trade (default 0.06)")
     ap.add_argument("--min-volume", type=float, default=0.0, help="min total traded volume in scan (default 0)")
     ap.add_argument("--min-price", type=float, default=0.10, help="min bid / last price (default 0.10)")
     ap.add_argument("--max-price", type=float, default=0.90, help="max last price (default 0.90)")
@@ -320,6 +321,7 @@ def main():
         max_price=args.max_price,
         min_level_size=args.min_level_size,
         min_outbid_notional=args.min_outbid_notional,
+        min_last_discount=args.min_last_discount,
     )
     ignore = set(args.ignore or [])
 

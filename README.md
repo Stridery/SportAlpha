@@ -112,9 +112,11 @@ cycle it pulls live balances, open orders, positions and order books directly
 from Kalshi and Polymarket US:
 
 - **Fast loop** (`--interval 300`, 5m): two-sided YES + NO Post-Only quoting
-  when flat (canceling the opposite side once one side fills), chasing only when
-  competing bids ahead total ≥ `$10` (`--min-outbid-notional 10`), and closing
-  positions when tight or approaching kickoff.
+  when flat (requiring at least `6c` discount below `last` via
+  `--min-last-discount 0.06` and canceling the opposite side once one side
+  fills), chasing only when competing bids ahead total ≥ `$10`
+  (`--min-outbid-notional 10`), and closing positions when tight or approaching
+  kickoff.
 - **Slow loop** (`--scan-interval 1800`, 30m): refresh candidate watchlist.
 - **Exits**: IOC close (YES at `bid`, NO at `ask`) when `ask - bid <= 0.05`
   (`--close-spread`) or during the pre-kickoff window `(0.5h .. 1.5h]`
