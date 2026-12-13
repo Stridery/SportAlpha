@@ -1,8 +1,8 @@
-"""One-line venue setup for the read-only scanner scripts (new_markets, soccer_fair):
+"""One-line venue setup for the read-only scanner (scripts/wide_spread.py):
 Kalshi REST throttled + signed when creds exist, and a Polymarket US SDK client."""
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime
 
 from . import kalshi_rest
 from .config import load_kalshi_creds, load_poly_creds
@@ -22,9 +22,20 @@ def init_kalshi() -> None:
         kalshi_rest.configure(env=kc.env)
 
 
-def kget(path: str, query: str = ""):
+def kget(path: str, query: str = "", require_auth: bool = False):
     """GET {KALSHI_API}{path} via the shared throttled client."""
-    return kalshi_rest.get_json(f"{KALSHI_API}{path}", query)
+    return kalshi_rest.request_json("GET", f"{KALSHI_API}{path}", query=query,
+                                    require_auth=require_auth)
+
+
+def kpost(path: str, body: dict):
+    """Authenticated POST {KALSHI_API}{path}."""
+    return kalshi_rest.request_json("POST", f"{KALSHI_API}{path}", body=body, require_auth=True)
+
+
+def kdelete(path: str):
+    """Authenticated DELETE {KALSHI_API}{path}."""
+    return kalshi_rest.request_json("DELETE", f"{KALSHI_API}{path}", require_auth=True)
 
 
 def poly_client():
@@ -43,10 +54,6 @@ def parse_ts(s):
         return None
 
 
-def iso(t: datetime) -> str:
-    return t.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
 def f2(x):
     try:
         return float(x)
@@ -57,3 +64,13 @@ def f2(x):
 def quote_val(q):
     """Poly quote field ({'value': '0.71', ...} or bare) -> float or None."""
     return f2(q.get("value") if isinstance(q, dict) else q)
+
+
+def clean_book(bid, ask, bsz=None, asz=None, min_size: float = 0.0):
+    """Drop empty or dust book sides (size <= 0 / < min_size, or 0 / 1 placeholder)."""
+    floor = max(min_size, 0.0)
+    if bid is not None and (bid <= 0 or (bsz is not None and (bsz <= 0 or bsz < floor))):
+        bid = None
+    if ask is not None and (ask >= 1 or ask <= 0 or (asz is not None and (asz <= 0 or asz < floor))):
+        ask = None
+    return bid, ask

@@ -11,7 +11,7 @@ data/
 *.pem
 secrets/
 
-# Run logs (collect.py writes timestamped files here)
+# Scanner output (wide_spread.py writes timestamped CSVs here)
 logs/
 
 # OS / editor

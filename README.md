@@ -1,101 +1,136 @@
-# SportAlpha: single-venue mispricing scanners (Kalshi / Polymarket US)
+# SportAlpha: wide bid/ask spread scanner (Kalshi / Polymarket US)
 
-These are read-only scanners. They look for mispriced sports markets on **Kalshi**
-and **Polymarket US** (`api.polymarket.us`, the CFTC-regulated venue), checking
-each venue on its own. Nothing here places orders.
+`scripts/wide_spread.py` is a read-only scanner for **Kalshi** and **Polymarket
+US** (`api.polymarket.us`). Nothing here places orders.
 
-> Earlier versions of this repo tried Kalshi ↔ Poly hedge arbitrage. That was
-> dropped because the Poly US feed lags and can't be trusted. The hedge code is
-> still in git history (`e12ecdf`), and a snapshot of its last uncommitted state
-> is in `logs/hedge-code-backup-20261103.tar.gz`.
+Finds **upcoming game markets in the chosen leagues whose book is wide or empty**:
+the idea is to rest a low bid before liquidity arrives and sell once it does.
 
-## Scanners
+1. **Book:** `ask − bid ≥ 15c` (`--min-spread`), ignoring fractional dust levels
+   smaller than `--min-level-size` (default `1.0`). A missing bid counts as 1c
+   and a missing ask as 99c, so a market with only a 5c ask doesn't qualify.
+2. **Time to the event:** between `--min-hours` (default 24) and `--max-hours`
+   (default 720 = 30 days; `0` = no cap).
+   - Kalshi uses `occurrence_datetime` (≈ the event's expected end). `close_time`
+     is often days after the event, so it isn't used.
+   - Poly uses `gameStartTime`, or `endDate` for futures and markets without one.
+3. **Traded & non-lopsided pricing:**
+   - Traded at least once (optional `--min-volume` floor, default `0`) and has a
+     last trade price (Kalshi reads `volume_fp` + `last_price_dollars` from the
+     market list; Poly reads live book + stats over parallel websockets).
+   - Last trade price within `[--min-price, --max-price]` (default `0.10..0.90`),
+     `bid ≤ max_price − 0.05`, `ask ≥ min_price + 0.10`.
+   - Drops dead underdogs (`bid ≤ 0.05` with `ask ≤ 0.35`) and stale/dumped
+     books where `ask` is ≥ `--max-last-drop` (default `0.15`) below `last`.
 
-### 1. Newly opened markets: `scripts/new_markets.py`
+**Sports:** soccer, basketball, football and motorsport by default (`--sports`,
+exact name, case-insensitive; the flag alone = every sport). Kalshi uses the
+series tag, Poly the `eventSubcategory`. Only the sports category is scanned.
 
-This shows what just opened, as **two tables**. Both are grouped by category:
-Sports (by sport), Politics/Elections, Entertainment, Crypto, Financials, ...
+**Leagues** (soccer, basketball and football; motorsport is not filtered): the
+`LEAGUES` whitelist in the script, matched on Kalshi's event
+`product_metadata.competition` and on the Poly slug's league code (`epl` in
+`asc-epl-...`). Women's editions count too. US college sports keep Division I
+only (FBS/FCS for football, D1 men's/women's for basketball and soccer) and drop
+D2/D3. `--all-leagues` turns it off.
 
-1. **New events** (`logs/new_events-<time>.csv`): games or events listed for the
-   first time. "First time" means the earliest market of the whole event opened
-   inside the window. One row per event, with its market types listed.
-2. **Added markets** (`logs/added_markets-<time>.csv`): older events that just
-   got a new market type, such as BTTS, totals, spreads, in-play lines or
-   goalscorers. One row per event × market type, not one row per option. Each
-   row also shows when the event was first listed (`game_opened`).
+- Soccer: top five leagues; Champions / Europa / Conference League; the top-five
+  countries' domestic cups; national-team competitions; MLS, Brasileirao, Liga MX
+  and Argentina's Primera; matching women's leagues (WSL, Liga F,
+  Frauen-Bundesliga, Premiere Ligue, NWSL, ...); NCAA Division I men's/women's
+  soccer.
+- Basketball: NBA, WNBA, and NCAA Division I men's/women's basketball.
+- Football: NFL and NCAA Division I football (FBS + FCS).
 
-Notes:
-- **Timestamps:** Kalshi markets use `open_time`; Poly markets use `createdAt`.
-- **When an event was first listed:** Poly uses the event's `createdAt`.
-  Kalshi uses the earliest `open_time` across the event's markets and its game's
-  main (winner) event.
-- **Game start time:** Poly gives the game start. Kalshi's comes from the
-  milestones API; when that's missing, the expiration time is shown with a `~`.
-- **LIVE** marks games that already started; `--hide-live` drops them.
-- **Arb flag:** for mutually exclusive events, Σask < 1 is flagged as a
-  model-free arb, before fees.
-- **CSV files:** both are always written. The terminal shows counts per
-  table, and prints a table's rows when it has at most `--print-max` of them
-  (default 40; `0` = never). With `--watch`, new rows are appended to the same
-  two files.
+**Result markets only.** Soccer, basketball and football keep just the full-game
+win/draw/loss (1X2 / moneyline) markets. All to-advance / advance-related
+markets (across every sport), spreads, totals, halves and props are dropped.
+
+- Kalshi: `competition_scope` is `Game` (winner series only; `*ADVANCE` and any
+  advance-related series/markets are excluded) or `Regulation Time Moneyline`
+  (the cups' 90-minute 1X2).
+- Poly: `sportsMarketType` is `soccer_team_full_time_winner`,
+  `basketball_team_full_game_winner`, or `football_team_full_game_winner`
+  (`soccer_game_to_advance` and any advance-related markets are excluded).
+
+Motorsport keeps race markets and drops season-long ones. Poly types every F1
+race market as a future, so a race date in the slug decides there.
+`--include-futures` turns all of this off.
+
+The terminal shows progress, then only the counts. The qualifying markets are
+grouped by game and written to `logs/wide_spread-<time>.csv`, one row per game,
+per venue and largest total volume first: league, game, event time and hours to it, how many
+markets qualify, their total volume, the game key, and in the last column
+(`market_list`) every qualifying market's key (Kalshi ticker / Poly slug), one
+per line, largest volume first.
+
+- Kalshi: a game's markets can sit in several series (winner, advance, ...)
+  whose event tickers share a suffix (`KXFACUPGAME-26DEC05MUNCOV`,
+  `KXFACUPADVANCE-26DEC05MUNCOV`); that suffix is the game.
+- Poly: gives each spread / total its own event, so the game comes from the
+  market slug (league code + team codes + date: `asc-lg1-tou-psg-2026-12-04-...`
+  → `lg1-tou-psg-2026-12-04`), which is also the slug of the game's main event
+  and gives its title.
+
+**Dedup:** a market whose key already appears in any earlier
+`logs/wide_spread-*.csv` is dropped. A game is written only if it has at least
+one new qualifying market, and its row lists only the new ones. If nothing is
+new, no CSV is written. `--no-dedup` turns it off. Deleting old CSVs from `logs/`
+lets their markets show up again.
 
 ```bash
-python scripts/new_markets.py                              # everything, last 60 min
-python scripts/new_markets.py --since 30 --category soccer --hide-live
-python scripts/new_markets.py --category politics elections
-python scripts/new_markets.py --watch 60                   # re-poll, append unseen rows
+python scripts/wide_spread.py                          # soccer/basketball/motorsport
+python scripts/wide_spread.py --sports Soccer Football  # football = American
+python scripts/wide_spread.py --min-spread 0.20        # stricter spread floor
+python scripts/wide_spread.py --min-hours 72 --max-hours 0
 ```
-
-### 2. Soccer derivative fair-pricer: `scripts/soccer_fair.py`
-
-For each upcoming game on each venue:
-
-1. Take that venue's own main markets as the truth. These are the 3-way result
-   (mid prices with the vig removed) and one full-match total line. The line is
-   the most-traded one whose mid is between 30c and 70c.
-2. Fit a Dixon-Coles goal model to them. It has three parameters: goal rates
-   λ1 and λ2, and ρ, a correction for low scores.
-3. Price every derivative market the venue lists from that model, then compare
-   with the book.
-
-The derivatives covered are totals, team totals, handicaps, BTTS, correct
-score, first to score, and their 1st- and 2nd-half versions.
-
-Edge is the per-contract profit after the taker fee, on the better side:
-
-- Buy YES at the ask: `fair − ask − fee`.
-- Buy NO at `1 − bid`: `bid − fair − fee`.
-
-```bash
-python scripts/soccer_fair.py                         # both venues, next 48h, summary
-python scripts/soccer_fair.py --game arsenal          # full table (fair prob + odds) for matching games
-python scripts/soccer_fair.py --all --csv logs/fair.csv
-```
-
-The model lives in `src/sportalpha_arb/soccer_model.py`. It is pure Python, so
-the scanners don't need numpy or scipy.
-
-Caveats:
-- **Half-time markets aren't calibrated yet.** The 1st- and 2nd-half rows
-  depend on `--half`, the share of goals scored in the 1st half (default 0.45).
-- **The Poly fee formula is assumed.** The code treats it as
-  `feeCoefficient × p(1−p)`. The Kalshi fee is `0.07 × fee_multiplier × p(1−p)`,
-  which Kalshi rounds up to the cent.
 
 ## Layout
 
 ```
 scripts/
-  new_markets.py   # filter 1: just-opened markets
-  soccer_fair.py   # filter 2: soccer derivative fair-pricer
+  wide_spread.py   # read-only scanner
+  run_bot.py       # 24/7 stateless auto-trading daemon (--dry-run supported)
+deploy/
+  sportalpha.service  # AWS EC2 systemd unit
 src/sportalpha_arb/
-  soccer_model.py  # Dixon-Coles fit + derivative pricing
-  clients.py       # venue setup + small parsing helpers shared by the scripts
-  kalshi_rest.py   # throttled / retrying / signed Kalshi REST GET
-  kalshi_auth.py   # Kalshi RSA-PSS request signing
+  clients.py       # venue setup + small parsing helpers
+  kalshi_rest.py   # throttled / retrying / signed Kalshi REST (GET/POST/DELETE)
+  kalshi_auth.py   # Kalshi request signing (Ed25519 or RSA-PSS)
   poly_rest.py     # throttle + 429 retry around Poly SDK calls
+  exec_types.py    # shared Book / OpenOrder / Position dataclasses
+  kalshi_exec.py   # Kalshi V2 order & portfolio adapter
+  poly_exec.py     # Polymarket US order & portfolio adapter
+  strategy.py      # stateless V1 decision logic
   config.py        # venue credentials from .env
 ```
+
+## 24/7 Bot & AWS Deployment
+
+`scripts/run_bot.py` is completely stateless (no SQLite, no log files). Every
+cycle it pulls live balances, open orders, positions and order books directly
+from Kalshi and Polymarket US:
+
+- **Fast loop** (`--interval 300`, 5m): manage exits, chase outbid buys (while
+  `ask - new_bid >= 0.15` and `new_bid <= last`), top up / open `$10` Post-Only
+  buys up to `$30` per market.
+- **Slow loop** (`--scan-interval 1800`, 30m): refresh candidate watchlist.
+- **Exits**: IOC sell at `bid` when `ask - bid <= 0.05` (`--close-spread`) or
+  within `2h` of kickoff (`--force-exit-hours 2`).
+
+```bash
+# 1. Safe single-cycle dry-run locally
+./venv/bin/python scripts/run_bot.py --dry-run --once
+
+# 2. Deploy on AWS EC2 (recommended: t4g.small in us-east-1, Ubuntu 24.04)
+sudo cp deploy/sportalpha.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now sportalpha
+sudo journalctl -u sportalpha -f
+```
+
+Remove `--dry-run` in `deploy/sportalpha.service` (then `daemon-reload` +
+`restart`) once dry-run output looks right.
 
 ## Setup
 
@@ -105,7 +140,7 @@ You need **Python 3.10+**. Then run `pip install -r requirements.txt` inside
 Copy `.env.example` to `.env`. **Both venues need a key**, because the Poly US
 SDK signs even read-only requests.
 
-- **Kalshi:** an API key ID plus an RSA private key. Use `KALSHI_ENV=prod`,
+- **Kalshi:** an API key ID plus its private key (Ed25519, the default, or RSA). In `.env` wrap the multi-line PEM in double quotes. Use `KALSHI_ENV=prod`,
   because demo odds aren't real-time. Public endpoints work without a key, but
   the rate limit is lower.
 - **Polymarket US:** the API key of a KYC'd account (Ed25519). Set

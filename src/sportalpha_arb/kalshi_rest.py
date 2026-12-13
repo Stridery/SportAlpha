@@ -12,6 +12,7 @@ a low rate limit, so we:
 """
 from __future__ import annotations
 
+import http.client
 import json
 import threading
 import time
@@ -49,31 +50,55 @@ def _throttle():
         _last = time.monotonic()
 
 
-def get_json(path: str, query: str = "", retries: int = 4):
-    """GET {host}{path}?{query} and return parsed JSON. `path` is the full URL path
-    (e.g. '/trade-api/v2/markets'); it is what gets signed. Throttled + retried."""
+def request_json(method: str, path: str, query: str = "", body: dict | None = None,
+                 retries: int = 4, require_auth: bool = False):
+    """Send a throttled, signed JSON request to Kalshi REST API.
+    `path` is the full URL path (e.g. '/trade-api/v2/markets'); it is what gets signed."""
     url = f"{_host}{path}" + (f"?{query}" if query else "")
     signed = _creds is not None
+    if require_auth and not signed:
+        raise RuntimeError("kalshi_rest: API credentials required for authenticated endpoint")
+    payload = json.dumps(body).encode("utf-8") if body is not None else None
+    is_get = method.upper() == "GET"
     backoff = 0.5
     for attempt in range(retries + 1):
         _throttle()
-        headers = {}
+        headers = {"Content-Type": "application/json"} if payload is not None else {}
         if signed:
             try:
-                headers = rest_headers(_creds[0], _creds[1], "GET", path)
-            except Exception:      # noqa: BLE001 - signing failed -> go anonymous
+                headers.update(rest_headers(_creds[0], _creds[1], method.upper(), path))
+            except Exception:      # noqa: BLE001
+                if require_auth:
+                    raise
                 signed = False
         try:
-            req = urllib.request.Request(url, headers=headers)
+            req = urllib.request.Request(url, data=payload, headers=headers, method=method.upper())
             with urllib.request.urlopen(req, timeout=25) as r:
-                return json.load(r)
+                raw = r.read()
+                return json.loads(raw) if raw else {}
         except urllib.error.HTTPError as e:
-            if e.code in (401, 403) and signed:
+            if e.code in (401, 403) and signed and not require_auth:
                 signed = False     # signature rejected -> retry anonymous (public ok)
                 continue
-            if (e.code == 429 or 500 <= e.code < 600) and attempt < retries:
+            if (e.code == 429 or (is_get and 500 <= e.code < 600)) and attempt < retries:
+                time.sleep(backoff)
+                backoff = min(backoff * 2, 8.0)
+                continue
+            err_body = ""
+            try:
+                err_body = e.read().decode("utf-8", "ignore")[:300]
+            except Exception:  # noqa: BLE001
+                pass
+            raise RuntimeError(f"Kalshi {method} {path} HTTP {e.code}: {err_body or e.reason}") from e
+        except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException):
+            if is_get and attempt < retries:
                 time.sleep(backoff)
                 backoff = min(backoff * 2, 8.0)
                 continue
             raise
     raise RuntimeError("kalshi_rest: retries exhausted")   # unreachable
+
+
+def get_json(path: str, query: str = "", retries: int = 4):
+    """GET {host}{path}?{query} and return parsed JSON."""
+    return request_json("GET", path, query=query, retries=retries)

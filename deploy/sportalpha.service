@@ -1,0 +1,24 @@
+[Unit]
+Description=SportAlpha 24/7 Wide-Spread Market-Making Bot (Kalshi + Polymarket US)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu/SportAlpha
+EnvironmentFile=/home/ubuntu/SportAlpha/.env
+# Start with --dry-run first to verify behavior, then remove --dry-run for live trading.
+ExecStart=/home/ubuntu/SportAlpha/venv/bin/python -u /home/ubuntu/SportAlpha/scripts/run_bot.py --dry-run
+Restart=always
+RestartSec=15
+KillSignal=SIGTERM
+TimeoutStopSec=30
+
+# Logs go straight to journald (no local log files):
+#   sudo journalctl -u sportalpha -f
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

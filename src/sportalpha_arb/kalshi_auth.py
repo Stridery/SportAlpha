@@ -1,4 +1,4 @@
-"""Kalshi RSA-PSS request signing for REST calls.
+"""Kalshi request signing for REST calls (Ed25519 or RSA-PSS, by key type).
 
 Signature message = timestamp_ms + METHOD + PATH, signed with the account's RSA
 private key. Headers are regenerated per request because the timestamp is part of
@@ -10,7 +10,7 @@ import base64
 import time
 
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import padding
+from cryptography.hazmat.primitives.asymmetric import ed25519, padding
 
 def _parse_private_key(text: str):
     """Parse an RSA private key from text.
@@ -44,14 +44,20 @@ def resolve_private_key(inline_pem, path):
 
 
 def _sign(private_key, message: str) -> str:
-    signature = private_key.sign(
-        message.encode("utf-8"),
-        padding.PSS(
-            mgf=padding.MGF1(hashes.SHA256()),
-            salt_length=padding.PSS.DIGEST_LENGTH,
-        ),
-        hashes.SHA256(),
-    )
+    """Ed25519 keys (Kalshi's default) sign the message directly; RSA keys use
+    RSA-PSS with SHA-256."""
+    data = message.encode("utf-8")
+    if isinstance(private_key, ed25519.Ed25519PrivateKey):
+        signature = private_key.sign(data)
+    else:
+        signature = private_key.sign(
+            data,
+            padding.PSS(
+                mgf=padding.MGF1(hashes.SHA256()),
+                salt_length=padding.PSS.DIGEST_LENGTH,
+            ),
+            hashes.SHA256(),
+        )
     return base64.b64encode(signature).decode("utf-8")
 
 
