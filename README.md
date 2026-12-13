@@ -111,12 +111,15 @@ src/sportalpha_arb/
 cycle it pulls live balances, open orders, positions and order books directly
 from Kalshi and Polymarket US:
 
-- **Fast loop** (`--interval 300`, 5m): manage exits, chase outbid buys (while
-  `ask - new_bid >= 0.15` and `new_bid <= last`), top up / open `$10` Post-Only
-  buys up to `$30` per market.
+- **Fast loop** (`--interval 300`, 5m): two-sided YES + NO Post-Only quoting
+  when flat (canceling the opposite side once one side fills), chasing only when
+  competing bids ahead total ≥ `$10` (`--min-outbid-notional 10`), and closing
+  positions when tight or approaching kickoff.
 - **Slow loop** (`--scan-interval 1800`, 30m): refresh candidate watchlist.
-- **Exits**: IOC sell at `bid` when `ask - bid <= 0.05` (`--close-spread`) or
-  within `2h` of kickoff (`--force-exit-hours 2`).
+- **Exits**: IOC close (YES at `bid`, NO at `ask`) when `ask - bid <= 0.05`
+  (`--close-spread`) or during the pre-kickoff window `(0.5h .. 1.5h]`
+  (`--manual-window-hours 0.5`, `--force-exit-hours 1.5`). Positions within
+  `<= 0.5h` of kickoff (or live) are assumed manual and left untouched.
 
 ```bash
 # 1. Safe single-cycle dry-run locally

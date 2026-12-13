@@ -34,12 +34,14 @@ class PolyExec:
         orders: list[OpenOrder] = []
         for o in raw or []:
             intent = o.get("intent") or ""
-            if intent == "ORDER_INTENT_BUY_LONG":
-                side = "buy"
-            elif intent == "ORDER_INTENT_SELL_LONG":
-                side = "sell"
-            else:
-                continue   # never touch SHORT orders
+            side = {
+                "ORDER_INTENT_BUY_LONG": "buy_yes",
+                "ORDER_INTENT_BUY_SHORT": "buy_no",
+                "ORDER_INTENT_SELL_LONG": "sell_yes",
+                "ORDER_INTENT_SELL_SHORT": "sell_no",
+            }.get(intent)
+            if not side:
+                continue
             rem = f2(o.get("leavesQuantity"))
             if rem is None:
                 q = f2(o.get("quantity")) or 0.0
@@ -77,15 +79,14 @@ class PolyExec:
                 qty = f2(p.get("netPositionDecimal") or p.get("netPosition")) or 0.0
                 if abs(qty) < 1e-6:
                     continue
-                avail = f2(p.get("qtyAvailableDecimal") or p.get("qtyAvailable"))
-                if avail is None:
-                    avail = qty if qty > 0 else 0.0
+                avail_raw = f2(p.get("qtyAvailableDecimal") or p.get("qtyAvailable"))
+                avail = abs(avail_raw) if avail_raw is not None else abs(qty)
                 avg_px = quote_val(p.get("avgPx") or p.get("costPerShare"))
                 cost = quote_val(p.get("cost"))
                 positions[slug] = Position(
                     market_key=slug,
                     qty=qty,
-                    available_qty=max(0.0, avail),
+                    available_qty=avail,
                     avg_price=avg_px,
                     cost=cost,
                 )
@@ -172,12 +173,26 @@ class PolyExec:
                 continue
         return out
 
-    def place_buy(self, slug: str, price: float, qty: float) -> str:
+    def place_buy_yes(self, slug: str, price: float, qty: float) -> str:
         r = poly_rest.scall(lambda: self.cli.orders.create({
             "marketSlug": slug,
             "intent": "ORDER_INTENT_BUY_LONG",
             "type": "ORDER_TYPE_LIMIT",
             "price": {"value": f"{price:.2f}", "currency": "USD"},
+            "quantity": int(qty) if float(qty).is_integer() else round(qty, 4),
+            "tif": "TIME_IN_FORCE_GOOD_TILL_CANCEL",
+            "participateDontInitiate": True,
+            "manualOrderIndicator": "MANUAL_ORDER_INDICATOR_AUTOMATIC",
+        }))
+        return (r or {}).get("id") or ""
+
+    def place_buy_no(self, slug: str, yes_ask_price: float, qty: float) -> str:
+        """Buy NO at (1 - yes_ask_price) = rest an ask on the YES book."""
+        r = poly_rest.scall(lambda: self.cli.orders.create({
+            "marketSlug": slug,
+            "intent": "ORDER_INTENT_BUY_SHORT",
+            "type": "ORDER_TYPE_LIMIT",
+            "price": {"value": f"{yes_ask_price:.2f}", "currency": "USD"},
             "quantity": int(qty) if float(qty).is_integer() else round(qty, 4),
             "tif": "TIME_IN_FORCE_GOOD_TILL_CANCEL",
             "participateDontInitiate": True,
@@ -200,13 +215,28 @@ class PolyExec:
             "marketSlug": order.market_key,
         }))
 
-    def sell_ioc(self, slug: str, price: float, qty: float) -> str:
+    def sell_yes_ioc(self, slug: str, price: float, qty: float) -> str:
+        """Close LONG YES position immediately at YES bid `price`."""
         q = int(qty) if float(qty).is_integer() else round(qty, 4)
         r = poly_rest.scall(lambda: self.cli.orders.create({
             "marketSlug": slug,
             "intent": "ORDER_INTENT_SELL_LONG",
             "type": "ORDER_TYPE_LIMIT",
             "price": {"value": f"{price:.2f}", "currency": "USD"},
+            "quantity": q,
+            "tif": "TIME_IN_FORCE_IMMEDIATE_OR_CANCEL",
+            "manualOrderIndicator": "MANUAL_ORDER_INDICATOR_AUTOMATIC",
+        }))
+        return (r or {}).get("id") or ""
+
+    def sell_no_ioc(self, slug: str, yes_ask_price: float, qty: float) -> str:
+        """Close SHORT (NO) position immediately by hitting YES ask `yes_ask_price`."""
+        q = int(qty) if float(qty).is_integer() else round(qty, 4)
+        r = poly_rest.scall(lambda: self.cli.orders.create({
+            "marketSlug": slug,
+            "intent": "ORDER_INTENT_SELL_SHORT",
+            "type": "ORDER_TYPE_LIMIT",
+            "price": {"value": f"{yes_ask_price:.2f}", "currency": "USD"},
             "quantity": q,
             "tif": "TIME_IN_FORCE_IMMEDIATE_OR_CANCEL",
             "manualOrderIndicator": "MANUAL_ORDER_INDICATOR_AUTOMATIC",

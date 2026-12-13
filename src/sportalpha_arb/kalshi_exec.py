@@ -9,6 +9,8 @@ from .clients import f2, init_kalshi, kdelete, kget, kpost, parse_ts
 from .exec_types import Book, OpenOrder, Position
 
 BOT_CID_PREFIX = "sa-"
+BOT_CID_YES = "sa-y-"
+BOT_CID_NO = "sa-n-"
 # Kalshi occurrence_datetime is ≈ expected game end (~2.5h after kickoff).
 KALSHI_END_OFFSET = timedelta(hours=2.5)
 
@@ -47,14 +49,20 @@ class KalshiExec:
                 filled = f2(o.get("fill_count_fp"))
                 if filled is None:
                     filled = f2(o.get("fill_count")) or 0.0
-                # Normalize to YES side
+                cid = o.get("client_order_id") or ""
+                is_bot = cid.startswith(BOT_CID_PREFIX)
+                # Normalize to unified 4-side model (price always YES-anchored)
                 book_side = (o.get("book_side") or "").lower()
                 action = (o.get("action") or "").lower()
                 side_raw = (o.get("side") or "").lower()
-                if book_side == "bid" or (action == "buy" and side_raw == "yes"):
-                    side = "buy"
+                if cid.startswith(BOT_CID_YES):
+                    side = "buy_yes"
+                elif cid.startswith(BOT_CID_NO):
+                    side = "buy_no"
+                elif book_side == "bid" or (action == "buy" and side_raw == "yes"):
+                    side = "buy_yes"
                 elif book_side == "ask" or (action == "sell" and side_raw == "yes"):
-                    side = "sell"
+                    side = "sell_yes" if (action == "sell" and side_raw == "yes") else "buy_no"
                 else:
                     continue
                 px = f2(o.get("yes_price_dollars"))
@@ -65,7 +73,6 @@ class KalshiExec:
                 if px is None:
                     c = f2(o.get("yes_price"))
                     px = (c / 100.0) if c is not None else 0.0
-                cid = o.get("client_order_id") or ""
                 orders.append(OpenOrder(
                     order_id=o["order_id"],
                     market_key=o["ticker"],
@@ -73,7 +80,7 @@ class KalshiExec:
                     price=px,
                     remaining_qty=rem,
                     filled_qty=filled,
-                    is_bot=cid.startswith(BOT_CID_PREFIX),
+                    is_bot=is_bot,
                 ))
             cursor = d.get("cursor") or ""
             if not cursor:
@@ -81,10 +88,13 @@ class KalshiExec:
         return orders
 
     def get_positions(self, open_orders: list[OpenOrder] | None = None) -> dict[str, Position]:
-        sell_locked: dict[str, float] = {}
+        sell_yes_locked: dict[str, float] = {}
+        sell_no_locked: dict[str, float] = {}
         for o in open_orders or []:
-            if o.side == "sell":
-                sell_locked[o.market_key] = sell_locked.get(o.market_key, 0.0) + o.remaining_qty
+            if o.side == "sell_yes":
+                sell_yes_locked[o.market_key] = sell_yes_locked.get(o.market_key, 0.0) + o.remaining_qty
+            elif o.side == "sell_no":
+                sell_no_locked[o.market_key] = sell_no_locked.get(o.market_key, 0.0) + o.remaining_qty
 
         positions: dict[str, Position] = {}
         cursor = ""
@@ -98,7 +108,10 @@ class KalshiExec:
                 if abs(qty) < 1e-6:
                     continue
                 tk = p["ticker"]
-                avail = max(0.0, qty - sell_locked.get(tk, 0.0)) if qty > 0 else 0.0
+                if qty > 0:
+                    avail = max(0.0, qty - sell_yes_locked.get(tk, 0.0))
+                else:
+                    avail = max(0.0, abs(qty) - sell_no_locked.get(tk, 0.0))
                 cost = f2(p.get("market_exposure_dollars"))
                 avg = (cost / abs(qty)) if (cost is not None and abs(qty) > 0) else None
                 positions[tk] = Position(
@@ -153,8 +166,8 @@ class KalshiExec:
                 continue
         return out
 
-    def place_buy(self, ticker: str, price: float, qty: float) -> str:
-        cid = f"{BOT_CID_PREFIX}{uuid.uuid4().hex[:12]}"
+    def place_buy_yes(self, ticker: str, price: float, qty: float) -> str:
+        cid = f"{BOT_CID_YES}{uuid.uuid4().hex[:12]}"
         r = kpost("/portfolio/events/orders", {
             "ticker": ticker,
             "client_order_id": cid,
@@ -167,11 +180,27 @@ class KalshiExec:
         })
         return (r.get("order") or r).get("order_id") or cid
 
+    def place_buy_no(self, ticker: str, yes_ask_price: float, qty: float) -> str:
+        """Buy NO at (1 - yes_ask_price) = rest an ask on the YES book."""
+        cid = f"{BOT_CID_NO}{uuid.uuid4().hex[:12]}"
+        r = kpost("/portfolio/events/orders", {
+            "ticker": ticker,
+            "client_order_id": cid,
+            "side": "ask",
+            "count": f"{qty:.2f}",
+            "price": f"{yes_ask_price:.4f}",
+            "time_in_force": "good_till_canceled",
+            "post_only": True,
+            "self_trade_prevention_type": "taker_at_cross",
+        })
+        return (r.get("order") or r).get("order_id") or cid
+
     def modify_buy(self, order: OpenOrder, new_price: float, new_remaining_qty: float) -> None:
         total_count = order.filled_qty + new_remaining_qty
+        book_side = "bid" if order.side == "buy_yes" else "ask"
         kpost(f"/portfolio/events/orders/{order.order_id}/amend", {
             "ticker": order.market_key,
-            "side": "bid",
+            "side": book_side,
             "count": f"{total_count:.2f}",
             "price": f"{new_price:.4f}",
         })
@@ -179,14 +208,30 @@ class KalshiExec:
     def cancel_order(self, order: OpenOrder) -> None:
         kdelete(f"/portfolio/events/orders/{order.order_id}")
 
-    def sell_ioc(self, ticker: str, price: float, qty: float) -> str:
-        cid = f"{BOT_CID_PREFIX}{uuid.uuid4().hex[:12]}"
+    def sell_yes_ioc(self, ticker: str, price: float, qty: float) -> str:
+        """Close LONG YES position immediately at YES bid `price`."""
+        cid = f"{BOT_CID_PREFIX}sy-{uuid.uuid4().hex[:10]}"
         r = kpost("/portfolio/events/orders", {
             "ticker": ticker,
             "client_order_id": cid,
             "side": "ask",
             "count": f"{qty:.2f}",
             "price": f"{price:.4f}",
+            "time_in_force": "immediate_or_cancel",
+            "reduce_only": True,
+            "self_trade_prevention_type": "taker_at_cross",
+        })
+        return (r.get("order") or r).get("order_id") or cid
+
+    def sell_no_ioc(self, ticker: str, yes_ask_price: float, qty: float) -> str:
+        """Close SHORT (NO) position immediately by hitting YES ask `yes_ask_price`."""
+        cid = f"{BOT_CID_PREFIX}sn-{uuid.uuid4().hex[:10]}"
+        r = kpost("/portfolio/events/orders", {
+            "ticker": ticker,
+            "client_order_id": cid,
+            "side": "bid",
+            "count": f"{qty:.2f}",
+            "price": f"{yes_ask_price:.4f}",
             "time_in_force": "immediate_or_cancel",
             "reduce_only": True,
             "self_trade_prevention_type": "taker_at_cross",

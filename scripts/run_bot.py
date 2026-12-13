@@ -26,7 +26,7 @@ sys.path.insert(0, os.path.join(_REPO, "src"))
 sys.path.insert(0, _SCRIPTS)
 
 import wide_spread as ws  # noqa: E402
-from sportalpha_arb.exec_types import MarketMeta  # noqa: E402
+from sportalpha_arb.exec_types import MarketMeta, sibling_bounds  # noqa: E402
 from sportalpha_arb.kalshi_exec import KalshiExec, kalshi_kickoff  # noqa: E402
 from sportalpha_arb.poly_exec import PolyExec  # noqa: E402
 from sportalpha_arb.strategy import Action, StrategyConfig, decide_market  # noqa: E402
@@ -89,6 +89,7 @@ def _discover(execs: dict, args) -> dict[str, dict[str, MarketMeta]]:
                 found["kalshi"][r.key] = MarketMeta(
                     "kalshi", r.key, r.league, r.game,
                     kalshi_kickoff(r.event_time), r.last, r.volume_total or 0.0,
+                    siblings=list(r.siblings),
                 )
             _log(f"scan kalshi: {len(krows)} candidates in {time.monotonic() - t0:.1f}s")
         except Exception as e:  # noqa: BLE001
@@ -102,6 +103,7 @@ def _discover(execs: dict, args) -> dict[str, dict[str, MarketMeta]]:
                 found["poly"][r.key] = MarketMeta(
                     "poly", r.key, r.league, r.game,
                     r.event_time, r.last, r.volume_total or 0.0,
+                    siblings=list(r.siblings),
                 )
             _log(f"scan poly: {len(prows)} candidates in {time.monotonic() - t0:.1f}s")
         except Exception as e:  # noqa: BLE001
@@ -131,23 +133,36 @@ def _execute_action(ex, act: Action, dry_run: bool) -> bool:
         if not dry_run:
             ex.cancel_order(act.order)
         return True
-    if act.kind == "sell_ioc":
-        _log(f"{tag}{ex.venue} SELL_IOC {act.market_key} px={act.price:.2f} "
+    if act.kind == "sell_yes_ioc":
+        _log(f"{tag}{ex.venue} SELL_YES_IOC {act.market_key} px={act.price:.2f} "
              f"qty={act.qty:g} ({act.reason})")
         if not dry_run:
-            ex.sell_ioc(act.market_key, act.price, act.qty)
+            ex.sell_yes_ioc(act.market_key, act.price, act.qty)
+        return True
+    if act.kind == "sell_no_ioc":
+        _log(f"{tag}{ex.venue} SELL_NO_IOC {act.market_key} yes_ask={act.price:.2f} "
+             f"(no_px={1 - act.price:.2f}) qty={act.qty:g} ({act.reason})")
+        if not dry_run:
+            ex.sell_no_ioc(act.market_key, act.price, act.qty)
         return True
     if act.kind == "modify_buy" and act.order is not None:
-        _log(f"{tag}{ex.venue} MODIFY_BUY {act.market_key} id={act.order.order_id[:10]} "
+        _log(f"{tag}{ex.venue} MODIFY_{act.order.side.upper()} {act.market_key} id={act.order.order_id[:10]} "
              f"px={act.price:.2f} qty={act.qty:g} ({act.reason})")
         if not dry_run:
             ex.modify_buy(act.order, act.price, act.qty)
         return True
-    if act.kind == "place_buy":
-        _log(f"{tag}{ex.venue} PLACE_BUY {act.market_key} px={act.price:.2f} "
+    if act.kind == "place_buy_yes":
+        _log(f"{tag}{ex.venue} PLACE_BUY_YES {act.market_key} px={act.price:.2f} "
              f"qty={act.qty:g} (${act.price * act.qty:.2f}) ({act.reason})")
         if not dry_run:
-            ex.place_buy(act.market_key, act.price, act.qty)
+            ex.place_buy_yes(act.market_key, act.price, act.qty)
+        return True
+    if act.kind == "place_buy_no":
+        no_px = round(1.0 - act.price, 4)
+        _log(f"{tag}{ex.venue} PLACE_BUY_NO {act.market_key} yes_ask={act.price:.2f} "
+             f"(no_px={no_px:.2f}) qty={act.qty:g} (${no_px * act.qty:.2f}) ({act.reason})")
+        if not dry_run:
+            ex.place_buy_no(act.market_key, act.price, act.qty)
         return True
     return False
 
@@ -156,6 +171,7 @@ def _run_venue_tick(
     ex,
     candidates: dict[str, MarketMeta],
     kickoffs: dict[str, datetime],
+    siblings_map: dict[str, list[str]],
     cfg: StrategyConfig,
     ignore: set[str],
     dry_run: bool,
@@ -169,15 +185,12 @@ def _run_venue_tick(
     for o in open_orders:
         orders_by_key.setdefault(o.market_key, []).append(o)
 
-    # Never touch markets where the account holds a SHORT / NO position (< 0)
-    short_keys = {k for k, p in positions.items() if p.qty < 0}
-    skip = ignore | short_keys
-
-    # Filter out ignored / short keys and non-sports manual positions
+    # Both YES (> 0) and NO (< 0) positions are managed (manual live bets inside
+    # manual_window_hours are skipped automatically in decide_market).
     managed_pos = {k: p for k, p in positions.items()
-                   if p.qty > 0 and k not in skip and (k in candidates or _is_sports_position(ex.venue, k))}
-    bot_order_keys = {o.market_key for o in open_orders if o.is_bot and o.market_key not in skip}
-    cand_keys = {k for k in candidates if k not in skip}
+                   if k not in ignore and (k in candidates or _is_sports_position(ex.venue, k))}
+    bot_order_keys = {o.market_key for o in open_orders if o.is_bot and o.market_key not in ignore}
+    cand_keys = {k for k in candidates if k not in ignore}
     tracked = sorted(set(managed_pos) | bot_order_keys | cand_keys)
 
     _log(f"{ex.venue} tick: bp=${buying_power:.2f} pos={len(managed_pos)} "
@@ -190,12 +203,18 @@ def _run_venue_tick(
     for k, m in candidates.items():
         if m.kickoff is not None:
             kickoffs[k] = m.kickoff
+        if m.siblings:
+            siblings_map[k] = m.siblings
 
     missing_ko = [k for k in tracked if k not in kickoffs]
     if missing_ko:
         kickoffs.update(ex.get_kickoffs(missing_ko))
 
-    books = ex.get_books(tracked, cached_last)
+    # Fetch books for tracked markets AND their mutually exclusive game siblings
+    book_keys = list(dict.fromkeys(
+        tracked + [s for k in tracked for s in siblings_map.get(k, [])]
+    ))
+    books = ex.get_books(book_keys, cached_last)
 
     # Process order: 1) positions (free cash first), 2) open orders, 3) new candidates (soonest kickoff first)
     def sort_key(k: str):
@@ -216,6 +235,14 @@ def _run_venue_tick(
         ko = kickoffs.get(key)
         hours = (ko - now).total_seconds() / 3600.0 if ko else None
 
+        sib_keys = siblings_map.get(key, [])
+        sib_qs = []
+        for sk in sib_keys:
+            sb = books.get(sk)
+            if sb is not None:
+                sib_qs.append((sb.best_bid(cfg.min_level_size)[0], sb.best_ask(cfg.min_level_size)[0]))
+        syn_bid, syn_ask = sibling_bounds(sib_qs, complete=(len(sib_qs) == len(sib_keys) and len(sib_keys) > 0))
+
         actions = decide_market(
             market_key=key,
             hours_to_kickoff=hours,
@@ -225,14 +252,20 @@ def _run_venue_tick(
             buying_power=buying_power,
             cfg=cfg,
             is_candidate=(key in cand_keys),
+            reserves_cash=ex.reserves_cash,
+            syn_bid=syn_bid,
+            syn_ask=syn_ask,
         )
         for act in actions:
             try:
                 did = _execute_action(ex, act, dry_run)
                 if did:
                     n_actions += 1
-                    if act.kind == "place_buy" and ex.reserves_cash and act.price and act.qty:
-                        buying_power = max(0.0, buying_power - act.price * act.qty)
+                    if ex.reserves_cash and act.price and act.qty:
+                        if act.kind == "place_buy_yes":
+                            buying_power = max(0.0, buying_power - act.price * act.qty)
+                        elif act.kind == "place_buy_no":
+                            buying_power = max(0.0, buying_power - (1.0 - act.price) * act.qty)
             except Exception as e:  # noqa: BLE001
                 _log(f"{ex.venue} ERROR {act.kind} {key}: {e}")
 
@@ -250,8 +283,9 @@ def main():
     ap.add_argument("--max-market-notional", type=float, default=30.0, help="max USD position per market (default 30)")
     ap.add_argument("--min-spread", type=float, default=0.15, help="min ask - bid to quote/chase (default 0.15)")
     ap.add_argument("--close-spread", type=float, default=0.05, help="ask - bid <= this -> IOC sell close (default 0.05)")
-    ap.add_argument("--force-exit-hours", type=float, default=2.0, help="hours before kickoff to cancel buys & force exit (default 2)")
-    ap.add_argument("--min-open-hours", type=float, default=4.0, help="min hours before kickoff to open new buys (default 4)")
+    ap.add_argument("--force-exit-hours", type=float, default=1.5, help="force-close window upper bound in hours before kickoff (default 1.5)")
+    ap.add_argument("--manual-window-hours", type=float, default=0.5, help="<= this many hours before kickoff (incl. live) is hands-off manual zone (default 0.5)")
+    ap.add_argument("--min-open-hours", type=float, default=2.0, help="min hours before kickoff to open new buys (default 2.0)")
     ap.add_argument("--max-hours", type=float, default=720.0, help="max hours to event in scan (default 720)")
     ap.add_argument("--min-level-size", type=float, default=1.0, help="ignore dust levels below this size (default 1.0)")
     ap.add_argument("--min-outbid-notional", type=float, default=10.0, help="only reprice if bids above us total >= this USD (default 10)")
@@ -278,6 +312,7 @@ def main():
         min_spread=args.min_spread,
         close_spread=args.close_spread,
         force_exit_hours=args.force_exit_hours,
+        manual_window_hours=args.manual_window_hours,
         min_open_hours=args.min_open_hours,
         slice_notional=args.slice_notional,
         max_market_notional=args.max_market_notional,
@@ -298,10 +333,11 @@ def main():
     _log(f"SportAlpha bot starting [{mode}] venues={list(execs)} interval={args.interval}s "
          f"scan={args.scan_interval}s slice=${cfg.slice_notional:g} cap=${cfg.max_market_notional:g} "
          f"spread>={cfg.min_spread:.2f} close<={cfg.close_spread:.2f} "
-         f"force_exit<={cfg.force_exit_hours:g}h open>{cfg.min_open_hours:g}h")
+         f"exit=({cfg.manual_window_hours:g}h..{cfg.force_exit_hours:g}h] open>{cfg.min_open_hours:g}h")
 
     candidates: dict[str, dict[str, MarketMeta]] = {v: {} for v in execs}
     kickoffs: dict[str, dict[str, datetime]] = {v: {} for v in execs}
+    siblings_map: dict[str, dict[str, list[str]]] = {v: {} for v in execs}
     last_scan = 0.0
 
     while not _STOP:
@@ -317,7 +353,7 @@ def main():
             if _STOP:
                 break
             try:
-                _run_venue_tick(ex, candidates[v], kickoffs[v], cfg, ignore, args.dry_run)
+                _run_venue_tick(ex, candidates[v], kickoffs[v], siblings_map[v], cfg, ignore, args.dry_run)
             except Exception as e:  # noqa: BLE001
                 _log(f"{v} tick FAILED: {e}")
 
