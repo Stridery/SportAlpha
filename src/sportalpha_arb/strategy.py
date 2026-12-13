@@ -188,7 +188,7 @@ def decide_market(
                 primary = ordered[0]
                 for extra in ordered[1:]:
                     actions.append(Action("cancel", market_key, "duplicate_buy_yes", order=extra))
-                if not _yes_bid_allowed(primary.price, yes_eff_ask, book.last, cfg):
+                if not _yes_bid_allowed(primary.price, yes_eff_ask, None, cfg):
                     actions.append(Action("cancel", market_key,
                                           f"yes_over_sibling_cap(px={primary.price:.2f},cap={yes_eff_ask:.2f})",
                                           order=primary))
@@ -199,7 +199,14 @@ def decide_market(
                         above_usd = book.notional_above(primary.price)
                         if above_usd >= cfg.min_outbid_notional - 1e-9:
                             new_px = round(comp_bid + 0.01, 2)
-                            if _yes_bid_allowed(new_px, yes_eff_ask, book.last, cfg):
+                            # Ignore min_last_discount if our own fill moved last to our avg_price
+                            last_chk = (None if (has_yes and pos.avg_price is not None
+                                                 and book.last is not None
+                                                 and abs(book.last - pos.avg_price) <= 0.02 + 1e-9)
+                                        else book.last)
+                            if _yes_bid_allowed(new_px, yes_eff_ask, last_chk, cfg) and (
+                                not has_yes or pos.avg_price is None or new_px <= pos.avg_price + 0.02 + 1e-9
+                            ):
                                 actions.append(Action("modify_buy", market_key,
                                                       f"outbid_yes({primary.price:.2f}->{new_px:.2f},above=${above_usd:.1f})",
                                                       price=new_px, qty=primary.remaining_qty, order=primary))
@@ -209,7 +216,7 @@ def decide_market(
                                                       f"outbid_yes_over_cap(comp={comp_bid:.2f},ask={yes_eff_ask:.2f})",
                                                       order=primary))
                                 my_yes_px = None
-        elif (is_candidate and not manual_buy_yes
+        elif ((is_candidate or has_yes) and not manual_buy_yes
               and hours_to_kickoff is not None and hours_to_kickoff > cfg.min_open_hours
               and yes_spread >= cfg.min_spread - 1e-9):
             rem_cap = cfg.max_market_notional - pos_usd
@@ -224,7 +231,15 @@ def decide_market(
                     if book.last is not None:
                         anchors.append(book.last - max(cfg.empty_bid_last_discount, cfg.min_last_discount))
                     target = round(min(anchors), 2) if anchors else None
-                if target is not None and _yes_bid_allowed(target, yes_eff_ask, book.last, cfg):
+                # If we already hold YES and our own fill set book.last ≈ avg_price,
+                # allow topping up at/below our entry price instead of self-blocking on min_last_discount.
+                own_fill_last = (has_yes and pos.avg_price is not None
+                                 and book.last is not None
+                                 and abs(book.last - pos.avg_price) <= 0.02 + 1e-9)
+                last_chk = None if own_fill_last else book.last
+                if (target is not None
+                        and _yes_bid_allowed(target, yes_eff_ask, last_chk, cfg)
+                        and (not own_fill_last or target <= pos.avg_price + 0.01 + 1e-9)):
                     qty = int(budget / target)
                     if qty >= 1:
                         actions.append(Action("place_buy_yes", market_key,
@@ -250,7 +265,7 @@ def decide_market(
                 primary = ordered[0]
                 for extra in ordered[1:]:
                     actions.append(Action("cancel", market_key, "duplicate_buy_no", order=extra))
-                if not _no_bid_allowed(primary.price, no_eff_bid, book.last, cfg):
+                if not _no_bid_allowed(primary.price, no_eff_bid, None, cfg):
                     actions.append(Action("cancel", market_key,
                                           f"no_over_sibling_cap(no_px={1 - primary.price:.2f},bid={no_eff_bid:.2f})",
                                           order=primary))
@@ -260,7 +275,14 @@ def decide_market(
                         above_usd = book.no_notional_above(primary.price)
                         if above_usd >= cfg.min_outbid_notional - 1e-9:
                             new_yes_ask = round(comp_ask - 0.01, 2)
-                            if _no_bid_allowed(new_yes_ask, no_eff_bid, book.last, cfg):
+                            last_no = (1.0 - book.last) if book.last is not None else None
+                            own_fill_last = (has_no and pos.avg_price is not None
+                                             and last_no is not None
+                                             and abs(last_no - pos.avg_price) <= 0.02 + 1e-9)
+                            last_chk = None if own_fill_last else book.last
+                            if _no_bid_allowed(new_yes_ask, no_eff_bid, last_chk, cfg) and (
+                                not own_fill_last or (1.0 - new_yes_ask) <= pos.avg_price + 0.02 + 1e-9
+                            ):
                                 actions.append(Action("modify_buy", market_key,
                                                       f"outbid_no({1 - primary.price:.2f}->{1 - new_yes_ask:.2f},above=${above_usd:.1f})",
                                                       price=new_yes_ask, qty=primary.remaining_qty, order=primary))
@@ -268,7 +290,7 @@ def decide_market(
                                 actions.append(Action("cancel", market_key,
                                                       f"outbid_no_over_cap(comp_no={1 - comp_ask:.2f},bid={no_eff_bid:.2f})",
                                                       order=primary))
-        elif (is_candidate and not manual_buy_no
+        elif ((is_candidate or has_no) and not manual_buy_no
               and hours_to_kickoff is not None and hours_to_kickoff > cfg.min_open_hours
               and no_spread >= cfg.min_spread - 1e-9):
             rem_cap = cfg.max_market_notional - pos_usd
@@ -283,7 +305,14 @@ def decide_market(
                     if book.last is not None:
                         anchors.append(book.last + max(cfg.empty_bid_last_discount, cfg.min_last_discount))
                     target_yes_ask = round(max(anchors), 2) if anchors else None
-                if target_yes_ask is not None and _no_bid_allowed(target_yes_ask, no_eff_bid, book.last, cfg):
+                last_no = (1.0 - book.last) if book.last is not None else None
+                own_fill_last = (has_no and pos.avg_price is not None
+                                 and last_no is not None
+                                 and abs(last_no - pos.avg_price) <= 0.02 + 1e-9)
+                last_chk = None if own_fill_last else book.last
+                if (target_yes_ask is not None
+                        and _no_bid_allowed(target_yes_ask, no_eff_bid, last_chk, cfg)
+                        and (not own_fill_last or (1.0 - target_yes_ask) <= pos.avg_price + 0.01 + 1e-9)):
                     no_cost = round(1.0 - target_yes_ask, 4)
                     qty = int(budget / no_cost)
                     if qty >= 1:
