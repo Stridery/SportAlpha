@@ -85,6 +85,7 @@ from urllib.parse import quote
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 from sportalpha_arb.clients import (clean_book, f2, init_kalshi, kget,  # noqa: E402
                                     parse_ts, poly_client, quote_val)
+from sportalpha_arb.exec_types import sibling_bounds  # noqa: E402
 
 _REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -189,6 +190,7 @@ class Row:
     league: str = ""
     game: str = ""                    # game title
     game_key: str = ""                # Kalshi event-ticker suffix / Poly event slug
+    siblings: tuple[str, ...] = ()    # mutually exclusive sibling market keys in same game
 
     @property
     def spread(self) -> float | None:
@@ -358,11 +360,16 @@ def _match_sport(series_tags: list[str], wanted: list[str]) -> str | None:
     return None
 
 
-def _qualifies(bid, ask, args) -> bool:
+def _qualifies(bid, ask, args, syn_bid=None, syn_ask=None) -> bool:
     """ask - bid >= --min-spread, a missing bid counting as 1c and a missing ask
-    as 99c (so a market with only a 5c ask is not wide)."""
+    as 99c (so a market with only a 5c ask is not wide). Sibling bounds further
+    tighten the effective spread using mutually exclusive outcomes in the game."""
     b = 0.01 if bid is None else bid
     a = 0.99 if ask is None else ask
+    if syn_bid is not None:
+        b = max(b, syn_bid)
+    if syn_ask is not None:
+        a = min(a, syn_ask)
     return a - b >= args.min_spread - 1e-9
 
 
@@ -419,16 +426,24 @@ def kalshi_rows(args, log) -> list[Row]:
                 continue
             if not args.include_futures and not _kalshi_is_game(ev, sport, stitle):
                 continue
-            for m in ev.get("markets") or []:
-                if m.get("status") not in (None, "active", "open"):
-                    continue
-                if _kalshi_is_advance(ev, stitle, m):
-                    continue
+            ev_mkts = [m for m in (ev.get("markets") or [])
+                       if m.get("status") in (None, "active", "open")
+                       and not _kalshi_is_advance(ev, stitle, m)]
+            ev_books = {}
+            for m in ev_mkts:
+                bsz_m, asz_m = f2(m.get("yes_bid_size_fp")), f2(m.get("yes_ask_size_fp"))
+                ev_books[m["ticker"]] = (
+                    clean_book(f2(m.get("yes_bid_dollars")), f2(m.get("yes_ask_dollars")), bsz_m, asz_m),
+                    bsz_m, asz_m,
+                )
+            for m in ev_mkts:
                 n_mkts += 1
                 seen_cats[league] = seen_cats.get(league, 0) + 1
-                bsz, asz = f2(m.get("yes_bid_size_fp")), f2(m.get("yes_ask_size_fp"))
-                bid, ask = clean_book(f2(m.get("yes_bid_dollars")), f2(m.get("yes_ask_dollars")), bsz, asz)
-                if not _qualifies(bid, ask, args):
+                tk = m["ticker"]
+                (bid, ask), bsz, asz = ev_books[tk]
+                sib_keys = tuple(k for k in ev_books if k != tk)
+                syn_bid, syn_ask = sibling_bounds([ev_books[k][0] for k in sib_keys], complete=True)
+                if not _qualifies(bid, ask, args, syn_bid=syn_bid, syn_ask=syn_ask):
                     continue
                 n_wide += 1
                 # occurrence_datetime ≈ the event's expected end; close_time can be days later
@@ -441,7 +456,8 @@ def kalshi_rows(args, log) -> list[Row]:
                 if vol <= 0:
                     continue
                 n_traded += 1
-                if vol < args.min_volume or not _price_ok(bid, ask, last, args):
+                eff_ask_check = min(ask, syn_ask) if (ask is not None and syn_ask is not None) else (syn_ask if ask is None else ask)
+                if vol < args.min_volume or not _price_ok(bid, eff_ask_check, last, args):
                     continue
                 label = m.get("yes_sub_title") or m.get("title") or ""
                 title = ev.get("title") or ev.get("event_ticker")
@@ -449,7 +465,7 @@ def kalshi_rows(args, log) -> list[Row]:
                 rows.append(Row(
                     "kalshi", cat, sport,
                     f"{title} | {label}" if label and label != title else title,
-                    m["ticker"], bid, ask,
+                    tk, bid, ask,
                     bsz if bid is not None else None,
                     asz if ask is not None else None,
                     last=last,
@@ -457,7 +473,8 @@ def kalshi_rows(args, log) -> list[Row]:
                     open_interest=f2(m.get("open_interest_fp")), close=parse_ts(m.get("close_time")),
                     event_time=event_time, league=league,
                     game=ev_title.split(":")[0].strip() or ev_title,
-                    game_key=(ev.get("event_ticker") or m["ticker"]).split("-", 1)[-1]))
+                    game_key=(ev.get("event_ticker") or tk).split("-", 1)[-1],
+                    siblings=sib_keys))
         prog.update(pages, f"{n_mkts} markets, {n_wide} wide or empty, {n_window} in window, "
                            f"{len(rows)} qualified")
         cursor = d.get("cursor")
@@ -532,6 +549,8 @@ def poly_rows(cli, args, log) -> list[Row]:
     from sportalpha_arb import poly_rest   # needs the Poly SDK; imported only when used
     now = datetime.now(timezone.utc)
     wide, seen_cats, seen_slugs, off, n_mkts, n_wide = [], {}, set(), 0, 0, 0
+    # Track all 1X2 soccer siblings (game_key -> {slug: (bid, ask)}) for cross-validation
+    soccer_1x2: dict[str, dict[str, tuple[float | None, float | None]]] = {}
     base_params: dict = {
         "active": True, "closed": False, "orderBy": ["id"], "orderDirection": "asc",
     }
@@ -569,6 +588,10 @@ def poly_rows(cli, args, log) -> list[Row]:
             n_mkts += 1
             seen_cats[league] = seen_cats.get(league, 0) + 1
             bid, ask = clean_book(quote_val(m.get("bestBidQuote")), quote_val(m.get("bestAskQuote")))
+            gm = _GAME_ID.match(m["slug"])
+            gkey = gm.group(1) if gm else ""
+            if (m.get("sportsMarketType") or "").lower() == "soccer_team_full_time_winner" and gkey:
+                soccer_1x2.setdefault(gkey, {})[m["slug"]] = (bid, ask)
             if not _qualifies(bid, ask, args):
                 continue
             n_wide += 1
@@ -577,7 +600,8 @@ def poly_rows(cli, args, log) -> list[Row]:
                 continue
             wide.append(Row("poly", cat.title(), sport.title(),
                             _poly_desc(m), m["slug"], bid, ask,
-                            close=parse_ts(m.get("endDate")), event_time=event_time, league=league))
+                            close=parse_ts(m.get("endDate")), event_time=event_time,
+                            league=league, game_key=gkey))
         off += len(batch)
         prog.update(off, f"{n_mkts} markets, {n_wide} wide or empty, {len(wide)} in window")
         if len(batch) < lim:
@@ -593,23 +617,37 @@ def poly_rows(cli, args, log) -> list[Row]:
     # Last trade / volume aren't in the market list, and the per-market REST endpoints
     # allow only ~1 request / 2 s. One websocket subscription returns a full snapshot
     # (live book + stats) for every candidate in seconds instead.
-    snaps = asyncio.run(_poly_snapshots(cli, [r.key for r in wide], args.ws_timeout, log))
+    # Attach 1X2 soccer siblings and include them in the WS snapshot for live cross-check
+    ws_slugs = list(dict.fromkeys(
+        [r.key for r in wide]
+        + [s for r in wide if r.game_key in soccer_1x2 for s in soccer_1x2[r.game_key]]
+    ))
+    snaps = asyncio.run(_poly_snapshots(cli, ws_slugs, args.ws_timeout, log))
+    live_books: dict[str, tuple[float | None, float | None, float | None, float | None]] = {}
+    for slug, d in snaps.items():
+        rb, rbsz = _best_level(d.get("bids"), max, args.min_level_size)
+        ra, rasz = _best_level(d.get("offers"), min, args.min_level_size)
+        cb, ca = clean_book(rb, ra, rbsz, rasz, args.min_level_size)
+        live_books[slug] = (cb, ca, rbsz if cb is not None else None, rasz if ca is not None else None)
+
     rows, n_missing, n_narrowed, n_traded, n_filtered = [], 0, 0, 0, 0
     for r in wide:
         d = snaps.get(r.key)
         if d is None:
             n_missing += 1           # can't tell whether it has traded
             continue
-        raw_bid, bsz = _best_level(d.get("bids"), max, args.min_level_size)
-        raw_ask, asz = _best_level(d.get("offers"), min, args.min_level_size)
-        bid, ask = clean_book(raw_bid, raw_ask, bsz, asz, args.min_level_size)
-        if not _qualifies(bid, ask, args):
-            n_narrowed += 1          # the live book no longer qualifies
+        bid, ask, bsz, asz = live_books[r.key]
+        sib_map = soccer_1x2.get(r.game_key) or {}
+        sib_keys = tuple(s for s in sib_map if s != r.key)
+        r.siblings = sib_keys
+        sib_qs = [live_books[s][:2] if s in live_books else sib_map[s] for s in sib_keys]
+        syn_bid, syn_ask = sibling_bounds(sib_qs, complete=(len(sib_keys) >= 2))
+        if not _qualifies(bid, ask, args, syn_bid=syn_bid, syn_ask=syn_ask):
+            n_narrowed += 1          # the live book (or sibling implied odds) no longer qualifies
             continue
         st = d.get("stats") or {}
         r.bid, r.ask = bid, ask
-        r.bid_size = bsz if bid is not None else None
-        r.ask_size = asz if ask is not None else None
+        r.bid_size, r.ask_size = bsz, asz
         r.last = quote_val(st.get("lastTradePx")) or None
         if r.last is None:
             continue
@@ -617,7 +655,8 @@ def poly_rows(cli, args, log) -> list[Row]:
         r.volume_total = f2(st.get("sharesTraded")) or 0.0
         r.open_interest = f2(st.get("openInterest"))
         r.last_trade_time = parse_ts(st.get("lastTradeSetTime"))
-        if r.volume_total < args.min_volume or not _price_ok(bid, ask, r.last, args):
+        eff_ask_check = min(ask, syn_ask) if (ask is not None and syn_ask is not None) else (syn_ask if ask is None else ask)
+        if r.volume_total < args.min_volume or not _price_ok(bid, eff_ask_check, r.last, args):
             n_filtered += 1
             continue
         rows.append(r)
