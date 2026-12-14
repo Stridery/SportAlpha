@@ -34,11 +34,10 @@ series tag, Poly the `eventSubcategory`. Only the sports category is scanned.
 only (FBS/FCS for football, D1 men's/women's for basketball and soccer) and drop
 D2/D3. `--all-leagues` turns it off.
 
-- Soccer: top five leagues; Champions / Europa / Conference League; the top-five
-  countries' domestic cups; national-team competitions; MLS, Brasileirao, Liga MX
-  and Argentina's Primera; matching women's leagues (WSL, Liga F,
-  Frauen-Bundesliga, Premiere Ligue, NWSL, ...); NCAA Division I men's/women's
-  soccer.
+- Soccer: top five leagues; Champions / Europa / Conference League;
+  national-team competitions; MLS, Brasileirao, Liga MX and Argentina's Primera;
+  matching women's leagues (WSL, Liga F, Frauen-Bundesliga, Premiere Ligue,
+  NWSL, ...); NCAA Division I men's/women's soccer. (Domestic cups are excluded.)
 - Basketball: NBA, WNBA, and NCAA Division I men's/women's basketball.
 - Football: NFL and NCAA Division I football (FBS + FCS).
 

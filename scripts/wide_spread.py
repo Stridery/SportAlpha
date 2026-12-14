@@ -109,15 +109,6 @@ LEAGUES = [
     ("Europa League", ["Europa League"], ["uel"]),
     ("Europa League (W)", [], ["wecq"]),
     ("Conference League", ["Conference League"], ["uecl"]),
-    # domestic cups of the top-five countries
-    ("FA Cup", ["FA Cup"], ["fac"]),
-    ("EFL Cup", ["EFL Cup", "England Women League Cup"], ["eflc"]),
-    ("EFL Cup (W)", [], ["fawlc"]),
-    ("Copa del Rey", ["Copa del Rey"], ["cdr"]),
-    ("Copa del Rey (W)", [], ["cpreina"]),
-    ("Coppa Italia", ["Coppa Italia"], ["cop"]),
-    ("DFB Pokal", ["DFB Pokal"], ["dfb"]),
-    ("Coupe de France", ["Coupe de France"], ["cdf"]),
     # national teams
     ("World Cup", ["FIFA World Cup", "FIFA World Cup Qualifiers"], ["fwc"]),
     ("Women's World Cup qualifiers (UEFA)", [], ["uwwcq"]),
