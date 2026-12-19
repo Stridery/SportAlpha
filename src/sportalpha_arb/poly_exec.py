@@ -242,3 +242,33 @@ class PolyExec:
             "manualOrderIndicator": "MANUAL_ORDER_INDICATOR_AUTOMATIC",
         }))
         return (r or {}).get("id") or ""
+
+    def buy_yes_ioc(self, slug: str, price: float, qty: float) -> str:
+        """Active TAKE: buy YES immediately via IOC up to `price`."""
+        q = int(qty) if float(qty).is_integer() else round(qty, 4)
+        r = poly_rest.scall(lambda: self.cli.orders.create({
+            "marketSlug": slug,
+            "intent": "ORDER_INTENT_BUY_LONG",
+            "type": "ORDER_TYPE_LIMIT",
+            "price": {"value": f"{price:.2f}", "currency": "USD"},
+            "quantity": q,
+            "tif": "TIME_IN_FORCE_IMMEDIATE_OR_CANCEL",
+            "participateDontInitiate": False,
+            "manualOrderIndicator": "MANUAL_ORDER_INDICATOR_AUTOMATIC",
+        }))
+        return (r or {}).get("id") or ""
+
+    def buy_no_ioc(self, slug: str, yes_ask_price: float, qty: float) -> str:
+        """Active TAKE: buy NO immediately via IOC (= hit YES bid down to `yes_ask_price`)."""
+        q = int(qty) if float(qty).is_integer() else round(qty, 4)
+        r = poly_rest.scall(lambda: self.cli.orders.create({
+            "marketSlug": slug,
+            "intent": "ORDER_INTENT_BUY_SHORT",
+            "type": "ORDER_TYPE_LIMIT",
+            "price": {"value": f"{yes_ask_price:.2f}", "currency": "USD"},
+            "quantity": q,
+            "tif": "TIME_IN_FORCE_IMMEDIATE_OR_CANCEL",
+            "participateDontInitiate": False,
+            "manualOrderIndicator": "MANUAL_ORDER_INDICATOR_AUTOMATIC",
+        }))
+        return (r or {}).get("id") or ""

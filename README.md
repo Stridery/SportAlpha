@@ -23,21 +23,18 @@ the idea is to rest a low bid before liquidity arrives and sell once it does.
    - Drops dead underdogs (`bid ≤ 0.05` with `ask ≤ 0.35`) and stale/dumped
      books where `ask` is ≥ `--max-last-drop` (default `0.15`) below `last`.
 
-**Sports:** soccer, basketball, football and motorsport by default (`--sports`,
-exact name, case-insensitive; the flag alone = every sport). Kalshi uses the
-series tag, Poly the `eventSubcategory`. Only the sports category is scanned.
+**Sports:** soccer, basketball and football (`--sports`, exact name, case-insensitive;
+only mainstream leagues with verified ESPN probability anchors). Kalshi uses the
+series tag, Poly the `sportsMarketType`. Motorsport and non-anchored leagues are
+excluded.
 
-**Leagues** (soccer, basketball and football; motorsport is not filtered): the
-`LEAGUES` whitelist in the script, matched on Kalshi's event
-`product_metadata.competition` and on the Poly slug's league code (`epl` in
-`asc-epl-...`). Women's editions count too. US college sports keep Division I
-only (FBS/FCS for football, D1 men's/women's for basketball and soccer) and drop
-D2/D3. `--all-leagues` turns it off.
+**Leagues:** the `LEAGUES` whitelist in `scripts/wide_spread.py` (23 mainstream
+leagues with verified ESPN DraftKings odds and/or ESPN Predictor coverage):
 
-- Soccer: top five leagues; Champions / Europa / Conference League;
-  national-team competitions; MLS, Brasileirao, Liga MX and Argentina's Primera;
-  matching women's leagues (WSL, Liga F, Frauen-Bundesliga, Premiere Ligue,
-  NWSL, ...); NCAA Division I men's/women's soccer. (Domestic cups are excluded.)
+- Soccer: top five leagues (EPL, La Liga, Serie A, Bundesliga, Ligue 1);
+  Champions / Europa / Conference League (plus UWCL); major international
+  tournaments (World Cup, Euros, Nations League, Copa America, AFCON, Gold Cup);
+  MLS, Brasileirao, Liga MX, Argentina Primera; WSL, Liga F, NWSL.
 - Basketball: NBA, WNBA, and NCAA Division I men's/women's basketball.
 - Football: NFL and NCAA Division I football (FBS + FCS).
 
@@ -97,30 +94,41 @@ src/sportalpha_arb/
   kalshi_rest.py   # throttled / retrying / signed Kalshi REST (GET/POST/DELETE)
   kalshi_auth.py   # Kalshi request signing (Ed25519 or RSA-PSS)
   poly_rest.py     # throttle + 429 retry around Poly SDK calls
+  espn_anchor.py   # stateless in-memory ESPN anchor (DraftKings odds + Predictor)
   exec_types.py    # shared Book / OpenOrder / Position dataclasses
   kalshi_exec.py   # Kalshi V2 order & portfolio adapter
   poly_exec.py     # Polymarket US order & portfolio adapter
-  strategy.py      # stateless V1 decision logic
+  strategy.py      # stateless V2 ESPN-anchored decision logic (Maker + TAKE + 2% Exit)
   config.py        # venue credentials from .env
 ```
 
 ## 24/7 Bot & AWS Deployment
 
-`scripts/run_bot.py` is completely stateless (no SQLite, no log files). Every
-cycle it pulls live balances, open orders, positions and order books directly
-from Kalshi and Polymarket US:
+`scripts/run_bot.py` is completely stateless (no SQLite, no `state.json`, no
+`ledger.csv`). Every tick reconciles directly against live exchange balances,
+open orders, positions, multi-level order books (Poly US via parallel WebSocket
+snapshots), and in-memory ESPN fair probabilities:
 
-- **Fast loop** (`--interval 300`, 5m): two-sided YES + NO Post-Only quoting
-  when flat (requiring at least `6c` discount below `last` via
-  `--min-last-discount 0.06` and canceling the opposite side once one side
-  fills), chasing only when competing bids ahead total ≥ `$10`
-  (`--min-outbid-notional 10`), and closing positions when tight or approaching
-  kickoff.
-- **Slow loop** (`--scan-interval 1800`, 30m): refresh candidate watchlist.
-- **Exits**: IOC close (YES at `bid`, NO at `ask`) when `ask - bid <= 0.05`
-  (`--close-spread`) or during the pre-kickoff window `(0.5h .. 1.5h]`
-  (`--manual-window-hours 0.5`, `--force-exit-hours 1.5`). Positions within
-  `<= 0.5h` of kickoff (or live) are assumed manual and left untouched.
+- **Strict ESPN Anchor**: only mainstream leagues with a valid ESPN fair
+  probability (DraftKings vig-free moneyline preferred, ESPN Predictor BPI/FPI
+  fallback; `teamId`-mapped with a >35c 6h jump circuit breaker). Supports
+  fresh zero-volume books.
+- **Fast loop** (`--fast-interval 10`, 10s): monitors held positions for rapid
+  exits and scans for **active IOC TAKE** opportunities (resting offers ≥25c
+  below DraftKings fair or ≥28c below Predictor fair in verified thin books,
+  with mandatory live single-game ESPN refresh before firing).
+- **Quote loop** (`--interval 60`, 60s): ESPN-anchored two-sided YES + NO
+  Post-Only quoting (`fair - 30c` for NBA/NFL/college, `fair - 20c` for soccer;
+  Kalshi 2-way split games quote YES per ticker to avoid double cash lock),
+  chasing up to `front_max` only when competing bids ahead total ≥ `$10` and ≥ 5
+  contracts, holding FIFO priority and waiting 15m before stepping down.
+- **Discovery loop** (`--scan-interval 1800`, 30m): refresh mainstream
+  ESPN-anchored candidate watchlist and ESPN schedules.
+- **Exits**: no passive resting take-profit sell orders; hold until clean spread
+  converges `ask - bid <= 0.02` (`--close-spread`, profitable net of taker fee)
+  or pre-kickoff force-exit window `(0.5h .. 1.5h]`, then sweep multi-level
+  bids/offers with IOC to close all at once. Positions within `<= 0.5h` of
+  kickoff (or live) remain hands-off manual zone.
 
 ```bash
 # 1. Safe single-cycle dry-run locally

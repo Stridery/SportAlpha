@@ -1,6 +1,7 @@
 """Kalshi V2 execution adapter (stateless, authenticated REST)."""
 from __future__ import annotations
 
+import concurrent.futures as cf
 import uuid
 from datetime import datetime, timedelta
 from urllib.parse import quote
@@ -128,9 +129,12 @@ class KalshiExec:
 
     def get_books(self, tickers: list[str],
                   cached_last: dict[str, float | None] | None = None) -> dict[str, Book]:
-        books: dict[str, Book] = {}
+        unique = sorted(set(tickers))
+        if not unique:
+            return {}
         cached_last = cached_last or {}
-        for tk in sorted(set(tickers)):
+
+        def _fetch_one(tk: str) -> tuple[str, Book | None]:
             try:
                 d = kget(f"/markets/{tk}/orderbook")
                 ob = d.get("orderbook_fp") or d.get("orderbook") or {}
@@ -145,12 +149,15 @@ class KalshiExec:
                     if no_px is not None and qty is not None and qty > 0:
                         offers.append((round(1.0 - no_px, 4), qty))
                 last = cached_last.get(tk)
-                if last is None:
-                    md = kget(f"/markets/{tk}").get("market") or {}
-                    last = f2(md.get("last_price_dollars")) or None
-                books[tk] = Book(bids=bids, offers=offers, last=last)
+                return tk, Book(bids=bids, offers=offers, last=last)
             except Exception:  # noqa: BLE001
-                continue
+                return tk, None
+
+        books: dict[str, Book] = {}
+        with cf.ThreadPoolExecutor(max_workers=min(6, len(unique))) as ex:
+            for tk, bk in ex.map(_fetch_one, unique):
+                if bk is not None:
+                    books[tk] = bk
         return books
 
     def get_kickoffs(self, tickers: list[str]) -> dict[str, datetime]:
@@ -234,6 +241,34 @@ class KalshiExec:
             "price": f"{yes_ask_price:.4f}",
             "time_in_force": "immediate_or_cancel",
             "reduce_only": True,
+            "self_trade_prevention_type": "taker_at_cross",
+        })
+        return (r.get("order") or r).get("order_id") or cid
+
+    def buy_yes_ioc(self, ticker: str, price: float, qty: float) -> str:
+        """Active TAKE: buy YES immediately via IOC up to `price`."""
+        cid = f"{BOT_CID_YES}tk-{uuid.uuid4().hex[:10]}"
+        r = kpost("/portfolio/events/orders", {
+            "ticker": ticker,
+            "client_order_id": cid,
+            "side": "bid",
+            "count": f"{qty:.2f}",
+            "price": f"{price:.4f}",
+            "time_in_force": "immediate_or_cancel",
+            "self_trade_prevention_type": "taker_at_cross",
+        })
+        return (r.get("order") or r).get("order_id") or cid
+
+    def buy_no_ioc(self, ticker: str, yes_ask_price: float, qty: float) -> str:
+        """Active TAKE: buy NO immediately via IOC (= sell YES down to `yes_ask_price`)."""
+        cid = f"{BOT_CID_NO}tk-{uuid.uuid4().hex[:10]}"
+        r = kpost("/portfolio/events/orders", {
+            "ticker": ticker,
+            "client_order_id": cid,
+            "side": "ask",
+            "count": f"{qty:.2f}",
+            "price": f"{yes_ask_price:.4f}",
+            "time_in_force": "immediate_or_cancel",
             "self_trade_prevention_type": "taker_at_cross",
         })
         return (r.get("order") or r).get("order_id") or cid

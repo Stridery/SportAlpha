@@ -91,13 +91,13 @@ _REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 KALSHI_CATS = ["Sports"]
 POLY_CATS = ["sports"]
-SPORTS = ["Soccer", "Basketball", "Football", "Motorsport"]
+SPORTS = ["Soccer", "Basketball", "Football"]
 
+# Mainstream leagues with verified ESPN probability anchors (DraftKings odds and/or ESPN Predictor).
 # (league, Kalshi competition names, Poly slug codes). Kalshi names are matched
-# case-insensitively with any women's marker ("(W)", "Women", "Women's") removed,
-# so e.g. "FIFA World Cup Qualifiers Women" matches "FIFA World Cup Qualifiers".
+# case-insensitively with any women's marker ("(W)", "Women", "Women's") removed.
 LEAGUES = [
-    # top five leagues
+    # top five European soccer leagues
     ("Premier League", ["EPL"], ["epl"]),
     ("La Liga", ["La Liga"], ["lal"]),
     ("Serie A", ["Serie A"], ["sea"]),
@@ -107,34 +107,24 @@ LEAGUES = [
     ("Champions League", ["Champions League"], ["ucl"]),
     ("Champions League (W)", [], ["uwcl"]),
     ("Europa League", ["Europa League"], ["uel"]),
-    ("Europa League (W)", [], ["wecq"]),
     ("Conference League", ["Conference League"], ["uecl"]),
-    # national teams
+    # major international competitions
     ("World Cup", ["FIFA World Cup", "FIFA World Cup Qualifiers"], ["fwc"]),
-    ("Women's World Cup qualifiers (UEFA)", [], ["uwwcq"]),
-    ("International friendlies", ["Intl Friendlies"], ["intf"]),
     ("Euros", ["Euros", "European Championship"], []),
     ("UEFA Nations League", ["UEFA Nations League"], ["unl"]),
     ("Copa America", ["Copa America"], []),
     ("AFCON", ["AFCON"], ["afcq"]),
     ("Gold Cup", ["CONCACAF Gold Cup"], []),
     ("CONCACAF Nations League", ["CONCACAF Nations League"], ["cnl"]),
-    ("Asian Cup", ["AFC Asian Cup"], []),
-    # Americas
+    # Americas soccer
     ("MLS", ["MLS"], ["mls"]),
     ("Brasileirao", ["Brasileiro Serie A"], ["bra"]),
-    ("Liga MX", ["Liga MX", "Liga MX Apertura", "Liga MX Femenil"], ["lmx"]),
+    ("Liga MX", ["Liga MX", "Liga MX Apertura"], ["lmx"]),
     ("Argentina Primera", ["Argentina Primera Division"], ["lpa"]),
-    # women's leagues matching the picks above (women's editions of the names
-    # above, e.g. "Serie A Women", already match)
+    # mainstream women's soccer leagues with ESPN DraftKings odds
     ("WSL", ["WSL", "Women's Super League"], ["wsl"]),
     ("Liga F", ["Liga F", "Spanish Liga F"], ["ligaf"]),
-    ("Frauen-Bundesliga", ["Frauen-Bundesliga", "Frauen Bundesliga", "German Women's Bundesliga"], ["fbl"]),
-    ("Premiere Ligue", ["Premiere Ligue", "D1 Arkema"], []),
     ("NWSL", ["NWSL"], ["nwsl"]),
-    # US college soccer (NCAA Division I)
-    ("NCAA Soccer", ["NCAA Mens Soccer"], ["ncaams"]),
-    ("NCAA Soccer (W)", ["NCAA Women's Soccer"], ["ncaaws"]),
     # basketball (pro + NCAA Division I)
     ("NBA", ["Pro Basketball (M)"], ["nba"]),
     ("WNBA", ["Pro Basketball (W)"], ["wnba"]),
@@ -182,6 +172,12 @@ class Row:
     game: str = ""                    # game title
     game_key: str = ""                # Kalshi event-ticker suffix / Poly event slug
     siblings: tuple[str, ...] = ()    # mutually exclusive sibling market keys in same game
+    yes_team: str = ""                # YES outcome team name (empty for draw)
+    no_team: str = ""                 # opponent / NO outcome team name
+    yes_abbr: str = ""                # YES outcome team abbreviation
+    no_abbr: str = ""                 # opponent team abbreviation
+    is_draw: bool = False             # True for soccer draw/tie market
+    is_two_way_split: bool = False    # True on Kalshi 2-market game (2 separate YES tickers)
 
     @property
     def spread(self) -> float | None:
@@ -255,22 +251,26 @@ def _base_comp(name: str) -> str:
 
 
 _WOMEN_ONLY = {
-    "WNBA", "Liga F", "WSL", "Frauen-Bundesliga", "Premiere Ligue", "NWSL",
-    "NCAA Soccer (W)", "NCAA Basketball (W)",
+    "WNBA", "Liga F", "WSL", "NWSL", "NCAA Basketball (W)", "Champions League (W)",
 }
 _KALSHI_LOWER_DIV = re.compile(r"D(?:2|3|II|III)GAME$", re.I)
 _KALSHI_LEAGUE = {_base_comp(k): lg for lg, ks, _ in LEAGUES for k in ks}
 _POLY_LEAGUE = {c: lg for lg, _, cs in LEAGUES for c in cs}
+_WOMEN_COMP_RE = re.compile(r"\b(?:women'?s?|femenil|frauen)\b|\(w\)", re.I)
 
 
 def _kalshi_league(ev: dict) -> str | None:
-    """Whitelisted league name ("(W)" appended for a women's edition), or None."""
+    """Whitelisted league name (only verified ESPN-anchored leagues), or None."""
     if _KALSHI_LOWER_DIV.search(ev.get("series_ticker") or ""):
         return None
     comp = (ev.get("product_metadata") or {}).get("competition") or ""
     lg = _KALSHI_LEAGUE.get(_base_comp(comp))
-    if lg and lg not in _WOMEN_ONLY and _base_comp(comp) != " ".join(comp.lower().split()):
-        lg += " (W)"
+    if not lg:
+        return None
+    # Drop women's editions of non-women-only competitions (e.g. Liga MX Femenil, Serie A Women)
+    # unless explicitly listed as a women's anchored league in LEAGUES.
+    if lg not in _WOMEN_ONLY and _WOMEN_COMP_RE.search(comp):
+        return None
     return lg
 
 
@@ -444,15 +444,25 @@ def kalshi_rows(args, log) -> list[Row]:
                 n_window += 1
                 vol = f2(m.get("volume_fp")) or 0.0
                 last = f2(m.get("last_price_dollars")) or None
-                if vol <= 0:
-                    continue
-                n_traded += 1
-                eff_ask_check = min(ask, syn_ask) if (ask is not None and syn_ask is not None) else (syn_ask if ask is None else ask)
-                if vol < args.min_volume or not _price_ok(bid, eff_ask_check, last, args):
-                    continue
-                label = m.get("yes_sub_title") or m.get("title") or ""
+                allow_untraded = bool(getattr(args, "allow_untraded", False))
+                if not allow_untraded:
+                    if vol <= 0:
+                        continue
+                    n_traded += 1
+                    eff_ask_check = min(ask, syn_ask) if (ask is not None and syn_ask is not None) else (syn_ask if ask is None else ask)
+                    if vol < args.min_volume or not _price_ok(bid, eff_ask_check, last, args):
+                        continue
+                elif vol > 0:
+                    n_traded += 1
+                label = (m.get("yes_sub_title") or m.get("title") or "").strip()
                 title = ev.get("title") or ev.get("event_ticker")
                 ev_title = ev.get("title") or ""
+                game_title = ev_title.split(":")[0].strip() or ev_title
+                suffix = tk.rsplit("-", 1)[-1]
+                is_draw = (label.lower() in ("tie", "draw") or suffix.upper() in ("TIE", "DRAW"))
+                yes_team = "" if is_draw else label
+                yes_abbr = "" if is_draw else suffix
+                is_two_way_split = (sport.lower() in ("basketball", "football") and len(ev_mkts) == 2)
                 rows.append(Row(
                     "kalshi", cat, sport,
                     f"{title} | {label}" if label and label != title else title,
@@ -463,9 +473,13 @@ def kalshi_rows(args, log) -> list[Row]:
                     volume_24h=f2(m.get("volume_24h_fp")), volume_total=vol,
                     open_interest=f2(m.get("open_interest_fp")), close=parse_ts(m.get("close_time")),
                     event_time=event_time, league=league,
-                    game=ev_title.split(":")[0].strip() or ev_title,
+                    game=game_title,
                     game_key=(ev.get("event_ticker") or tk).split("-", 1)[-1],
-                    siblings=sib_keys))
+                    siblings=sib_keys,
+                    yes_team=yes_team,
+                    yes_abbr=yes_abbr,
+                    is_draw=is_draw,
+                    is_two_way_split=is_two_way_split))
         prog.update(pages, f"{n_mkts} markets, {n_wide} wide or empty, {n_window} in window, "
                            f"{len(rows)} qualified")
         cursor = d.get("cursor")
@@ -536,7 +550,198 @@ def _best_level(levels: list[dict] | None, pick, min_size: float = 0.0) -> tuple
     return best_px, by_px[best_px]
 
 
+_POLY_SMT_BY_SPORT = [
+    ("Basketball", "basketball_team_full_game_winner"),
+    ("Football", "football_team_full_game_winner"),
+    ("Soccer", "soccer_team_full_time_winner"),
+]
+
+
+def _poly_event_rows(cli, args, log) -> list[Row]:
+    """Fast Poly discovery via cli.events.list filtered by sportsMarketTypes.
+    Returns result markets with full team/marketSides metadata in seconds (no 200k market scan)."""
+    from sportalpha_arb import poly_rest
+    now = datetime.now(timezone.utc)
+    wide: list[Row] = []
+    seen_cats: dict[str, int] = {}
+    seen_slugs: set[str] = set()
+    soccer_1x2: dict[str, dict[str, tuple[float | None, float | None]]] = {}
+    n_mkts = n_wide = 0
+
+    wanted_sports = {s.lower() for s in (args.sports or [])}
+    for sport, smt in _POLY_SMT_BY_SPORT:
+        if wanted_sports and sport.lower() not in wanted_sports:
+            continue
+        off = 0
+        while off < 5000:
+            params = {
+                "closed": False,
+                "sportsMarketTypes": [smt],
+                "limit": 100,
+                "offset": off,
+                "orderBy": ["startDate"],
+                "orderDirection": "asc",
+            }
+            r = poly_rest.scall(lambda p=params: cli.events.list(p))
+            evs = r.get("events", r) if isinstance(r, dict) else r
+            if not evs:
+                break
+            off += len(evs)
+            for ev in evs:
+                ev_start = parse_ts(ev.get("startTime") or ev.get("gameStartTime"))
+                ev_title = (ev.get("title") or "").strip()
+                ev_mkts = [
+                    m for m in (ev.get("markets") or [])
+                    if (m.get("sportsMarketType") or "").lower() == smt
+                    and not _poly_is_advance(m)
+                ]
+                if not ev_mkts:
+                    continue
+
+                # For soccer 1X2, extract the two real teams from the non-draw markets' marketSides
+                soccer_teams: list[tuple[str, str]] = []
+                if sport == "Soccer":
+                    for sm in ev_mkts:
+                        for side in sm.get("marketSides") or []:
+                            if side.get("long"):
+                                tm = side.get("team") or {}
+                                tn = (tm.get("name") or "").strip()
+                                ta = (tm.get("abbreviation") or "").strip()
+                                if tn and (tn, ta) not in soccer_teams:
+                                    soccer_teams.append((tn, ta))
+
+                for m in ev_mkts:
+                    slug = m.get("slug") or ""
+                    if not slug or slug in seen_slugs:
+                        continue
+                    seen_slugs.add(slug)
+                    code = (slug.split("-") + ["", ""])[1]
+                    league = _POLY_LEAGUE.get(code)
+                    if not args.all_leagues and not league:
+                        continue
+                    league = league or code or "-"
+                    n_mkts += 1
+                    seen_cats[league] = seen_cats.get(league, 0) + 1
+
+                    bid, ask = clean_book(quote_val(m.get("bestBidQuote")), quote_val(m.get("bestAskQuote")))
+                    gm = _GAME_ID.match(slug)
+                    gkey = gm.group(1) if gm else (ev.get("slug") or slug)
+                    if sport == "Soccer" and gkey:
+                        soccer_1x2.setdefault(gkey, {})[slug] = (bid, ask)
+
+                    event_time = parse_ts(m.get("gameStartTime")) or ev_start or parse_ts(m.get("endDate"))
+                    if not _in_window(event_time, now, args):
+                        continue
+                    if not _qualifies(bid, ask, args):
+                        continue
+                    n_wide += 1
+
+                    yes_team = no_team = yes_abbr = no_abbr = ""
+                    is_draw = False
+                    if sport == "Soccer":
+                        for side in m.get("marketSides") or []:
+                            if side.get("long"):
+                                tm = side.get("team") or {}
+                                yes_team = (tm.get("name") or "").strip()
+                                yes_abbr = (tm.get("abbreviation") or "").strip()
+                        last_tok = slug.rsplit("-", 1)[-1].lower()
+                        is_draw = (last_tok == "draw" or not yes_team)
+                        if is_draw:
+                            yes_team = ""
+                            if len(soccer_teams) >= 2:
+                                yes_team, yes_abbr = soccer_teams[0]
+                                no_team, no_abbr = soccer_teams[1]
+                        else:
+                            for tn, ta in soccer_teams:
+                                if tn != yes_team:
+                                    no_team, no_abbr = tn, ta
+                                    break
+                    else:
+                        for side in m.get("marketSides") or []:
+                            tm = side.get("team") or {}
+                            tn = (tm.get("name") or side.get("description") or "").strip()
+                            ta = (tm.get("abbreviation") or "").strip()
+                            if side.get("long"):
+                                yes_team, yes_abbr = tn, ta
+                            else:
+                                no_team, no_abbr = tn, ta
+
+                    wide.append(Row(
+                        "poly", "Sports", sport,
+                        _poly_desc(m), slug, bid, ask,
+                        close=parse_ts(m.get("endDate")), event_time=event_time,
+                        league=league, game=ev_title or _poly_desc(m), game_key=gkey,
+                        yes_team=yes_team, no_team=no_team,
+                        yes_abbr=yes_abbr, no_abbr=no_abbr,
+                        is_draw=is_draw, is_two_way_split=False,
+                    ))
+            if len(evs) < 100:
+                break
+
+    log(f"  poly: {n_mkts} result markets ({_cats(seen_cats)}), {n_wide} wide in window")
+
+    # Fetch live multi-level WS snapshots for candidates + soccer siblings
+    ws_slugs = list(dict.fromkeys(
+        [r.key for r in wide]
+        + [s for r in wide if r.game_key in soccer_1x2 for s in soccer_1x2[r.game_key]]
+    ))
+    snaps = asyncio.run(_poly_snapshots(cli, ws_slugs, args.ws_timeout, log))
+    live_books: dict[str, tuple[float | None, float | None, float | None, float | None]] = {}
+    for slug, d in snaps.items():
+        rb, rbsz = _best_level(d.get("bids"), max, args.min_level_size)
+        ra, rasz = _best_level(d.get("offers"), min, args.min_level_size)
+        cb, ca = clean_book(rb, ra, rbsz, rasz, args.min_level_size)
+        live_books[slug] = (cb, ca, rbsz if cb is not None else None, rasz if ca is not None else None)
+
+    allow_untraded = bool(getattr(args, "allow_untraded", False))
+    rows: list[Row] = []
+    n_missing = n_narrowed = n_traded = n_filtered = 0
+    for r in wide:
+        d = snaps.get(r.key)
+        if d is None:
+            if not allow_untraded:
+                n_missing += 1
+                continue
+            # Keep listing-level wide market if WS timed out on an empty book
+            sib_map = soccer_1x2.get(r.game_key) or {}
+            r.siblings = tuple(s for s in sib_map if s != r.key)
+            rows.append(r)
+            continue
+        bid, ask, bsz, asz = live_books[r.key]
+        sib_map = soccer_1x2.get(r.game_key) or {}
+        sib_keys = tuple(s for s in sib_map if s != r.key)
+        r.siblings = sib_keys
+        sib_qs = [live_books[s][:2] if s in live_books else sib_map[s] for s in sib_keys]
+        syn_bid, syn_ask = sibling_bounds(sib_qs, complete=(len(sib_keys) >= 2))
+        if not _qualifies(bid, ask, args, syn_bid=syn_bid, syn_ask=syn_ask):
+            n_narrowed += 1
+            continue
+        st = d.get("stats") or {}
+        r.bid, r.ask = bid, ask
+        r.bid_size, r.ask_size = bsz, asz
+        r.last = quote_val(st.get("lastTradePx")) or None
+        r.volume_total = f2(st.get("sharesTraded")) or 0.0
+        r.open_interest = f2(st.get("openInterest"))
+        r.last_trade_time = parse_ts(st.get("lastTradeSetTime"))
+        if r.last is not None:
+            n_traded += 1
+        if not allow_untraded:
+            if r.last is None:
+                continue
+            eff_ask_check = min(ask, syn_ask) if (ask is not None and syn_ask is not None) else (syn_ask if ask is None else ask)
+            if r.volume_total < args.min_volume or not _price_ok(bid, eff_ask_check, r.last, args):
+                n_filtered += 1
+                continue
+        rows.append(r)
+    extra = f", {n_missing} without snapshot" if n_missing else ""
+    log(f"  poly: {len(rows)} qualified ({n_traded} traded, {n_narrowed} narrowed on live book, "
+        f"{n_filtered} filtered{extra})")
+    return rows
+
+
 def poly_rows(cli, args, log) -> list[Row]:
+    if not args.include_futures and args.poly_categories == POLY_CATS:
+        return _poly_event_rows(cli, args, log)
     from sportalpha_arb import poly_rest   # needs the Poly SDK; imported only when used
     now = datetime.now(timezone.utc)
     wide, seen_cats, seen_slugs, off, n_mkts, n_wide = [], {}, set(), 0, 0, 0
@@ -839,6 +1044,8 @@ def main():
     ap.add_argument("--ws-timeout", type=float, default=60, help="Poly: seconds to wait for snapshots")
     ap.add_argument("--no-dedup", action="store_true",
                     help="also write markets already listed in earlier logs/wide_spread-*.csv")
+    ap.add_argument("--allow-untraded", action="store_true",
+                    help="include empty / zero-volume books (used with ESPN anchor)")
     ap.add_argument("--out", default=None, help="CSV path (default logs/wide_spread-<time>.csv)")
     args = ap.parse_args()
 
