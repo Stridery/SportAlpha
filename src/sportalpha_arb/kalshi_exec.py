@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 from urllib.parse import quote
 
 from .clients import f2, init_kalshi, kdelete, kget, kpost, parse_ts
-from .exec_types import Book, OpenOrder, Position
+from .exec_types import Book, OpenOrder, Position, taker_fee
 
 BOT_CID_PREFIX = "sa-"
 BOT_CID_YES = "sa-y-"
@@ -27,14 +27,87 @@ class KalshiExec:
 
     def __init__(self) -> None:
         init_kalshi()
+        self._shard_balances: dict[int, float] = {}
+        self._ticker_shard: dict[str, int] = {}
 
     def get_buying_power(self) -> float:
         d = kget("/portfolio/balance", require_auth=True)
+        breakdown = d.get("balance_breakdown") or []
+        if breakdown:
+            sb: dict[int, float] = {}
+            for item in breakdown:
+                idx = item.get("exchange_index")
+                bal = f2(item.get("balance"))
+                if idx is not None and bal is not None:
+                    sb[int(idx)] = bal
+            if sb:
+                self._shard_balances = sb
         bd = f2(d.get("balance_dollars"))
         if bd is not None:
             return bd
         bc = f2(d.get("balance"))
         return (bc / 100.0) if bc is not None else 0.0
+
+    def _get_market_shard(self, ticker: str) -> int:
+        if ticker in self._ticker_shard:
+            return self._ticker_shard[ticker]
+        try:
+            md = kget(f"/markets/{ticker}").get("market") or {}
+            idx = md.get("exchange_index")
+            shard = int(idx) if idx is not None else 0
+            self._ticker_shard[ticker] = shard
+            return shard
+        except Exception:  # noqa: BLE001
+            return 0
+
+    def _ensure_shard_balance(self, ticker: str, needed_usd: float) -> int:
+        """Ensure the market's exchange shard holds at least `needed_usd`.
+        Automatically transfers cash from other shards via Kalshi's intra-exchange
+        transfer endpoint (unit: centicents, $1 = 10,000)."""
+        dest = self._get_market_shard(ticker)
+        if needed_usd <= 0:
+            return dest
+        if not self._shard_balances:
+            self.get_buying_power()
+        cur = self._shard_balances.get(dest, 0.0)
+        if cur >= needed_usd + 0.05:
+            return dest
+
+        # Re-read live shard balances once before moving funds
+        self.get_buying_power()
+        cur = self._shard_balances.get(dest, 0.0)
+        if cur >= needed_usd + 0.05:
+            return dest
+
+        # Target a small fee cushion (+$0.50) so fee rounding never trips insufficient_balance
+        shortfall = (needed_usd + 0.50) - cur
+        donors = sorted(
+            ((s, b) for s, b in self._shard_balances.items() if s != dest and b >= 0.01),
+            key=lambda kv: -kv[1],
+        )
+        for src, avail in donors:
+            if shortfall <= 1e-4:
+                break
+            move = min(avail, shortfall)
+            # Round down to integer centicents ($1 = 10,000 centicents) so we never exceed avail
+            amt_cc = int(move * 10000)
+            if amt_cc < 100:  # < $0.01
+                continue
+            kpost("/portfolio/intra_exchange_instance_transfer", {
+                "amount": amt_cc,
+                "client_transfer_id": str(uuid.uuid4()),
+                "source": "event_contract",
+                "destination": "event_contract",
+                "source_exchange_shard": src,
+                "destination_exchange_shard": dest,
+                "source_subaccount": 0,
+                "destination_subaccount": 0,
+            })
+            moved_usd = amt_cc / 10000.0
+            self._shard_balances[src] = max(0.0, self._shard_balances.get(src, 0.0) - moved_usd)
+            self._shard_balances[dest] = self._shard_balances.get(dest, 0.0) + moved_usd
+            shortfall -= moved_usd
+        return dest
 
     def get_open_orders(self) -> list[OpenOrder]:
         orders: list[OpenOrder] = []
@@ -166,6 +239,9 @@ class KalshiExec:
         for tk in sorted(set(tickers)):
             try:
                 md = kget(f"/markets/{tk}").get("market") or {}
+                idx = md.get("exchange_index")
+                if idx is not None:
+                    self._ticker_shard[tk] = int(idx)
                 et = parse_ts(md.get("occurrence_datetime")) or parse_ts(md.get("expected_expiration_time"))
                 ko = kalshi_kickoff(et)
                 if ko is not None:
@@ -175,6 +251,8 @@ class KalshiExec:
         return out
 
     def place_buy_yes(self, ticker: str, price: float, qty: float) -> str:
+        cost = price * qty
+        shard = self._ensure_shard_balance(ticker, cost)
         cid = f"{BOT_CID_YES}{uuid.uuid4().hex[:12]}"
         r = kpost("/portfolio/events/orders", {
             "ticker": ticker,
@@ -186,10 +264,13 @@ class KalshiExec:
             "post_only": True,
             "self_trade_prevention_type": "taker_at_cross",
         })
+        self._shard_balances[shard] = max(0.0, self._shard_balances.get(shard, 0.0) - cost)
         return (r.get("order") or r).get("order_id") or cid
 
     def place_buy_no(self, ticker: str, yes_ask_price: float, qty: float) -> str:
         """Buy NO at (1 - yes_ask_price) = rest an ask on the YES book."""
+        cost = (1.0 - yes_ask_price) * qty
+        shard = self._ensure_shard_balance(ticker, cost)
         cid = f"{BOT_CID_NO}{uuid.uuid4().hex[:12]}"
         r = kpost("/portfolio/events/orders", {
             "ticker": ticker,
@@ -201,9 +282,18 @@ class KalshiExec:
             "post_only": True,
             "self_trade_prevention_type": "taker_at_cross",
         })
+        self._shard_balances[shard] = max(0.0, self._shard_balances.get(shard, 0.0) - cost)
         return (r.get("order") or r).get("order_id") or cid
 
     def modify_buy(self, order: OpenOrder, new_price: float, new_remaining_qty: float) -> None:
+        if order.side == "buy_yes":
+            old_cost = order.price * order.remaining_qty
+            new_cost = new_price * new_remaining_qty
+        else:
+            old_cost = (1.0 - order.price) * order.remaining_qty
+            new_cost = (1.0 - new_price) * new_remaining_qty
+        delta = max(0.0, new_cost - old_cost)
+        shard = self._ensure_shard_balance(order.market_key, delta) if delta > 0.01 else self._get_market_shard(order.market_key)
         total_count = order.filled_qty + new_remaining_qty
         book_side = "bid" if order.side == "buy_yes" else "ask"
         kpost(f"/portfolio/events/orders/{order.order_id}/amend", {
@@ -212,6 +302,8 @@ class KalshiExec:
             "count": f"{total_count:.2f}",
             "price": f"{new_price:.4f}",
         })
+        if delta > 0:
+            self._shard_balances[shard] = max(0.0, self._shard_balances.get(shard, 0.0) - delta)
 
     def cancel_order(self, order: OpenOrder) -> None:
         kdelete(f"/portfolio/events/orders/{order.order_id}")
@@ -248,6 +340,8 @@ class KalshiExec:
 
     def buy_yes_ioc(self, ticker: str, price: float, qty: float) -> str:
         """Active TAKE: buy YES immediately via IOC up to `price`."""
+        cost = (price + taker_fee(price)) * qty
+        shard = self._ensure_shard_balance(ticker, cost)
         cid = f"{BOT_CID_YES}tk-{uuid.uuid4().hex[:10]}"
         r = kpost("/portfolio/events/orders", {
             "ticker": ticker,
@@ -258,10 +352,14 @@ class KalshiExec:
             "time_in_force": "immediate_or_cancel",
             "self_trade_prevention_type": "taker_at_cross",
         })
+        self._shard_balances[shard] = max(0.0, self._shard_balances.get(shard, 0.0) - cost)
         return (r.get("order") or r).get("order_id") or cid
 
     def buy_no_ioc(self, ticker: str, yes_ask_price: float, qty: float) -> str:
         """Active TAKE: buy NO immediately via IOC (= sell YES down to `yes_ask_price`)."""
+        no_px = 1.0 - yes_ask_price
+        cost = (no_px + taker_fee(no_px)) * qty
+        shard = self._ensure_shard_balance(ticker, cost)
         cid = f"{BOT_CID_NO}tk-{uuid.uuid4().hex[:10]}"
         r = kpost("/portfolio/events/orders", {
             "ticker": ticker,
@@ -272,4 +370,5 @@ class KalshiExec:
             "time_in_force": "immediate_or_cancel",
             "self_trade_prevention_type": "taker_at_cross",
         })
+        self._shard_balances[shard] = max(0.0, self._shard_balances.get(shard, 0.0) - cost)
         return (r.get("order") or r).get("order_id") or cid
