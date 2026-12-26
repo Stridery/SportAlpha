@@ -113,8 +113,8 @@ def decide_exit(
     """
     actions: list[Action] = []
 
-    # 0. Manual live-bet window (<= 0.5h): hands-off
-    if hours_to_kickoff is not None and hours_to_kickoff <= cfg.manual_window_hours:
+    # 0. Manual live-bet window (<= 0.5h) or unknown kickoff: fail-safe hands-off
+    if hours_to_kickoff is None or hours_to_kickoff <= cfg.manual_window_hours:
         return actions, True
 
     clean_bk = book.without_orders(open_orders)

@@ -174,12 +174,20 @@ def _discover(
 
 
 def _is_sports_position(venue: str, key: str) -> bool:
-    """Guardrail so stateless restarts never touch non-sports manual positions."""
+    """Guardrail so stateless restarts only manage moneyline game positions (never manual props/spreads)."""
     if venue == "poly":
         parts = key.split("-")
         code = parts[1] if len(parts) > 1 else ""
-        return code in ws._POLY_LEAGUE
-    return key.upper().startswith("KX") and "ADVANCE" not in key.upper()
+        if code not in ws._POLY_LEAGUE:
+            return False
+        prefix = parts[0].lower() if parts else ""
+        low = key.lower()
+        return prefix in ("aec", "atc", "asc") and not any(
+            tok in low for tok in ("-spread", "-total", "-over", "-under", "-prop", "-1h", "-2h", "-1q", "-btts", "advance")
+        )
+    up = key.upper()
+    series = up.split("-", 1)[0]
+    return series.startswith("KX") and series.endswith(("GAME", "MATCH")) and "ADVANCE" not in up
 
 
 def _execute_action(ex, act: Action, dry_run: bool) -> bool:

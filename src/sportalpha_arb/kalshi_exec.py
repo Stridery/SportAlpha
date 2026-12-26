@@ -12,8 +12,9 @@ from .exec_types import Book, OpenOrder, Position
 BOT_CID_PREFIX = "sa-"
 BOT_CID_YES = "sa-y-"
 BOT_CID_NO = "sa-n-"
-# Kalshi occurrence_datetime is ≈ expected game end (~2.5h after kickoff).
-KALSHI_END_OFFSET = timedelta(hours=2.5)
+# Kalshi occurrence_datetime / expected_expiration_time is exact kickoff + 3h
+# (verified across NBA, CBB, NFL, CFB, EPL; close_time is exact kickoff + 48h).
+KALSHI_END_OFFSET = timedelta(hours=3)
 
 
 def kalshi_kickoff(event_time: datetime | None) -> datetime | None:

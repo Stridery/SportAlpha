@@ -166,7 +166,15 @@ class PolyExec:
             try:
                 r = poly_rest.scall(lambda s=slug: self.cli.markets.retrieve_by_slug(s))
                 m = r.get("market", r) if isinstance(r, dict) else r
-                ts = parse_ts(m.get("gameStartTime")) or parse_ts(m.get("endDate"))
+                # Never fall back to endDate (often +14 days after kickoff);
+                # unknown kickoff returns missing -> fail-safe hands-off in decide_exit.
+                ts = parse_ts(m.get("gameStartTime"))
+                if ts is None and m.get("eventSlug"):
+                    ev_slug = m["eventSlug"]
+                    er = poly_rest.scall(lambda es=ev_slug: self.cli.events.list({"slug": [es], "limit": 1}))
+                    evs = er.get("events", er) if isinstance(er, dict) else er
+                    if evs:
+                        ts = parse_ts(evs[0].get("startTime") or evs[0].get("gameStartTime"))
                 if ts is not None:
                     out[slug] = ts
             except Exception:  # noqa: BLE001
