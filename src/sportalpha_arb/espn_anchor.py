@@ -68,8 +68,8 @@ SOCCER_LEAGUES: set[str] = {
 
 ANCHORED_LEAGUES: set[str] = set(TWO_WAY_LEAGUES) | SOCCER_LEAGUES
 
-# Common Kalshi / Poly team name aliases -> normalized ESPN equivalents
-_TWO_WAY_ALIASES: dict[str, str] = {
+# NBA-only aliases (never applied to NCAA so e.g. NCAA "New Orleans" isn't turned into Pelicans)
+_NBA_ALIASES: dict[str, str] = {
     "los angeles c": "la clippers",
     "la c": "la clippers",
     "los angeles l": "los angeles lakers",
@@ -81,6 +81,10 @@ _TWO_WAY_ALIASES: dict[str, str] = {
     "oklahoma city": "oklahoma city thunder",
     "san antonio": "san antonio spurs",
     "new orleans": "new orleans pelicans",
+}
+
+# Common Kalshi / Poly NCAA & general team name aliases -> normalized ESPN equivalents
+_TWO_WAY_ALIASES: dict[str, str] = {
     "va tech": "virginia tech",
     "ga tech": "georgia tech",
     "nm state": "new mexico state",
@@ -112,6 +116,12 @@ _TWO_WAY_ALIASES: dict[str, str] = {
     "se missouri state": "southeast missouri state",
     "southeast missouri": "southeast missouri state",
     "east texas a m": "east texas a m",
+    "usc upstate": "south carolina upstate",
+    "appalachian state": "app state",
+    "central connecticut state": "central connecticut",
+    "grambling state": "grambling",
+    "southeastern louisiana": "se louisiana",
+    "new orleans": "lsu new orleans",
 }
 
 _SOCCER_ALIASES: dict[str, str] = {
@@ -161,7 +171,7 @@ class FairQuote:
     jump_blocked: bool = False   # True if >35c jump detected within 6h
 
 
-def norm(s: str | None) -> str:
+def norm(s: str | None, league: str = "") -> str:
     """Normalize team name: ASCII, lowercase, strip (W), expand 'st.'/'mt.' abbreviations."""
     if not s:
         return ""
@@ -179,6 +189,8 @@ def norm(s: str | None) -> str:
     t = re.sub(r"\btenn\b", "tennessee", t)
     t = re.sub(r"\bcal\b", "california", t)
     t = re.sub(r"\s+", " ", t).strip()
+    if league == "NBA" and t in _NBA_ALIASES:
+        return _NBA_ALIASES[t]
     return _TWO_WAY_ALIASES.get(t, t)
 
 
@@ -278,10 +290,10 @@ def _iso_ts(s: str | None) -> float | None:
         return None
 
 
-def _team_keys(t: dict) -> set[str]:
+def _team_keys(t: dict, league: str = "") -> set[str]:
     out: set[str] = set()
     for field in ("location", "shortDisplayName", "displayName", "name", "abbreviation"):
-        v = norm(t.get(field))
+        v = norm(t.get(field), league)
         if v:
             out.add(v)
     return out
@@ -301,18 +313,12 @@ def _pick_by_team_id(ev: dict, by_id: dict[str, float] | None, yes_is_home: bool
 
 
 def _name_matches_set(name_norm: str, abbr_norm: str, key_set: set[str]) -> bool:
+    """Exact normalized key membership only (no substring matching, which causes
+    false collisions like 'louisiana' in 'southeastern louisiana' or 'florida' in 'florida a m')."""
     if name_norm and name_norm in key_set:
         return True
     if abbr_norm and abbr_norm in key_set:
         return True
-    # Substring word match for long names (e.g., "portland trail blazers" vs "portland")
-    if name_norm and len(name_norm) >= 4:
-        for k in key_set:
-            if len(k) >= 4 and (
-                re.search(r"\b" + re.escape(name_norm) + r"\b", k)
-                or re.search(r"\b" + re.escape(k) + r"\b", name_norm)
-            ):
-                return True
     return False
 
 
@@ -404,8 +410,8 @@ class ESPNAnchor:
                             "sport": path,
                             "id": eid,
                             "tip": tip,
-                            "A": _team_keys(A),
-                            "H": _team_keys(H),
+                            "A": _team_keys(A, lg),
+                            "H": _team_keys(H, lg),
                             "A_id": A_id,
                             "H_id": H_id,
                             "dk_by_id": dk_by_id,
@@ -470,14 +476,14 @@ class ESPNAnchor:
         if not near:
             return None
 
-        y_name, y_abbr = norm(meta.yes_team), norm(meta.yes_abbr)
-        n_name, n_abbr = norm(meta.no_team), norm(meta.no_abbr)
+        y_name, y_abbr = norm(meta.yes_team, meta.league), norm(meta.yes_abbr, meta.league)
+        n_name, n_abbr = norm(meta.no_team, meta.league), norm(meta.no_abbr, meta.league)
 
         # If no_team missing (e.g. Kalshi), parse from game title "TeamA vs TeamB"
         if not n_name and meta.game:
             parts = re.split(r"\s+(?:vs\.?|at|@)\s+", meta.game, flags=re.I)
             if len(parts) == 2:
-                p0, p1 = norm(parts[0]), norm(parts[1])
+                p0, p1 = norm(parts[0], meta.league), norm(parts[1], meta.league)
                 if y_name and (y_name == p0 or y_name in p0 or p0 in y_name):
                     n_name = p1
                 elif y_name and (y_name == p1 or y_name in p1 or p1 in y_name):
@@ -485,7 +491,7 @@ class ESPNAnchor:
                 elif not y_name:
                     y_name, n_name = p0, p1
 
-        # Pass 1: exact both-teams match (away/home or flipped)
+        # Strict exact BOTH-teams match only (never single-team Pass 2 fallback!)
         hits: list[tuple[dict, bool]] = []
         for e in near:
             if _name_matches_set(y_name, y_abbr, e["A"]) and _name_matches_set(n_name, n_abbr, e["H"]):
@@ -494,21 +500,6 @@ class ESPNAnchor:
                 hits.append((e, True))
         if len(hits) == 1:
             return hits[0]
-
-        # Pass 2: unique single-team match in the ±6h window (catches minor spelling diffs on opponent)
-        if y_name or n_name:
-            cand: list[tuple[dict, bool]] = []
-            for e in near:
-                ya = _name_matches_set(y_name, y_abbr, e["A"]) if (y_name or y_abbr) else False
-                yh = _name_matches_set(y_name, y_abbr, e["H"]) if (y_name or y_abbr) else False
-                na = _name_matches_set(n_name, n_abbr, e["A"]) if (n_name or n_abbr) else False
-                nh = _name_matches_set(n_name, n_abbr, e["H"]) if (n_name or n_abbr) else False
-                if (ya or nh) and not (yh or na):
-                    cand.append((e, False))
-                elif (yh or na) and not (ya or nh):
-                    cand.append((e, True))
-            if len(cand) == 1:
-                return cand[0]
         return None
 
     def _match_soccer(self, meta: MarketMeta) -> tuple[dict, int] | None:
