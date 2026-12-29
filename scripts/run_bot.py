@@ -605,17 +605,19 @@ def main():
     ap.add_argument("--fast-interval", type=int, default=10, help="fast EXIT/TAKE loop seconds (default 10s)")
     ap.add_argument("--interval", type=int, default=60, help="full quote cycle seconds (default 60s)")
     ap.add_argument("--scan-interval", type=int, default=1800, help="full discovery & ESPN scan seconds (default 1800s)")
-    ap.add_argument("--slice-notional", type=float, default=10.0, help="USD per maker buy order slice (default 10)")
-    ap.add_argument("--max-market-notional", type=float, default=30.0, help="max USD position per market/game (default 30)")
-    ap.add_argument("--min-spread", type=float, default=0.15, help="min clean ask - bid to quote/take (default 0.15)")
+    ap.add_argument("--slice-notional", type=float, default=20.0, help="USD per maker buy order slice (default 20)")
+    ap.add_argument("--max-market-notional", type=float, default=50.0, help="max USD position per market/game (default 50)")
+    ap.add_argument("--min-spread", type=float, default=0.10, help="min clean ask - bid to quote/take (default 0.10)")
     ap.add_argument("--cancel-spread", type=float, default=0.05, help="cancel resting buys once spread <= this (default 0.05)")
     ap.add_argument("--close-spread", type=float, default=0.02, help="clean ask - bid <= this -> IOC close (default 0.02)")
-    ap.add_argument("--depth-default", type=float, default=0.30, help="discount below ESPN fair for NBA/NFL/college (default 0.30)")
-    ap.add_argument("--depth-soccer", type=float, default=0.20, help="discount below ESPN fair for soccer (default 0.20)")
-    ap.add_argument("--front-max-default", type=float, default=0.10, help="max chase closer to fair for NBA/NFL/college (default 0.10)")
+    ap.add_argument("--depth-dk", type=float, default=0.15, help="discount below DraftKings fair for 2-way maker (default 0.15)")
+    ap.add_argument("--front-max-dk", type=float, default=0.05, help="max chase closer to DraftKings fair (default 0.05)")
+    ap.add_argument("--depth-default", type=float, default=0.22, help="discount below ESPN Predictor fair for 2-way maker (default 0.22)")
+    ap.add_argument("--front-max-default", type=float, default=0.07, help="max chase closer to ESPN Predictor fair (default 0.07)")
+    ap.add_argument("--depth-soccer", type=float, default=0.15, help="discount below DraftKings fair for soccer maker (default 0.15)")
     ap.add_argument("--front-max-soccer", type=float, default=0.05, help="max chase closer to fair for soccer (default 0.05)")
-    ap.add_argument("--take-depth-dk", type=float, default=0.25, help="active TAKE discount with DraftKings odds (default 0.25)")
-    ap.add_argument("--take-depth-pred", type=float, default=0.28, help="active TAKE discount with ESPN Predictor only (default 0.28)")
+    ap.add_argument("--take-depth-dk", type=float, default=0.12, help="active TAKE discount with DraftKings odds (default 0.12)")
+    ap.add_argument("--take-depth-pred", type=float, default=0.20, help="active TAKE discount with ESPN Predictor only (default 0.20)")
     ap.add_argument("--no-take", action="store_true", help="disable active IOC TAKE")
     ap.add_argument("--force-exit-hours", type=float, default=1.5, help="force-close window upper bound in hours (default 1.5)")
     ap.add_argument("--manual-window-hours", type=float, default=0.5, help="<= this many hours before kickoff is hands-off (default 0.5)")
@@ -651,9 +653,11 @@ def main():
         min_open_hours=args.min_open_hours,
         slice_notional=args.slice_notional,
         max_market_notional=args.max_market_notional,
+        depth_dk=args.depth_dk,
+        front_max_dk=args.front_max_dk,
         depth_default=args.depth_default,
-        depth_soccer=args.depth_soccer,
         front_max_default=args.front_max_default,
+        depth_soccer=args.depth_soccer,
         front_max_soccer=args.front_max_soccer,
         take_depth_dk=args.take_depth_dk,
         take_depth_pred=args.take_depth_pred,
@@ -684,7 +688,7 @@ def main():
         f"SportAlpha V2 starting [{mode}] venues={list(execs)} "
         f"fast={args.fast_interval}s quote={args.interval}s scan={args.scan_interval}s "
         f"slice=${cfg.slice_notional:g} cap=${cfg.max_market_notional:g} "
-        f"depth={cfg.depth_default:.2f}/{cfg.depth_soccer:.2f} "
+        f"depth(dk/pred/soc)={cfg.depth_dk:.2f}/{cfg.depth_default:.2f}/{cfg.depth_soccer:.2f} "
         f"close<={cfg.close_spread:.2f} take={'ON' if cfg.enable_take else 'OFF'}"
         f"({cfg.take_depth_dk:.2f}/{cfg.take_depth_pred:.2f})"
     )

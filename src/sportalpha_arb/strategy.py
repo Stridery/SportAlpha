@@ -29,20 +29,22 @@ from .exec_types import Book, OpenOrder, Position, taker_fee
 
 @dataclass
 class StrategyConfig:
-    min_spread: float = 0.15            # required clean ask - bid to quote / take
+    min_spread: float = 0.10            # required clean ask - bid to quote / take
     cancel_spread: float = 0.05         # cancel resting entry buys once spread <= 5c
     close_spread: float = 0.02          # clean ask - bid <= 2c (profitable) -> IOC close
     force_exit_hours: float = 1.5       # (manual_window_hours, 1.5h] -> cancel buys & force close
     manual_window_hours: float = 0.5    # <= 0.5h before kickoff (or live) -> hands-off
     min_open_hours: float = 2.0         # only open brand-new buys / takes > 2h before kickoff
-    slice_notional: float = 10.0        # USD per maker buy order slice
-    max_market_notional: float = 30.0   # max USD position cost per market / game
-    depth_default: float = 0.30         # NBA/NFL/WNBA/CBB/WCBB/CFB: base bid = fair - 30c
-    depth_soccer: float = 0.20          # Soccer 1X2: base bid = fair - 20c
-    front_max_default: float = 0.10     # max step-up closer to fair (basketball/football)
-    front_max_soccer: float = 0.05      # max step-up closer to fair (soccer)
-    take_depth_dk: float = 0.25         # active TAKE discount with DraftKings odds
-    take_depth_pred: float = 0.28       # active TAKE discount with ESPN Predictor only
+    slice_notional: float = 20.0        # USD per maker buy order slice
+    max_market_notional: float = 50.0   # max USD position cost per market / game
+    depth_dk: float = 0.15              # DraftKings-anchored 2-way: base bid = fair - 15c
+    front_max_dk: float = 0.05          # DraftKings-anchored 2-way: chase up to fair - 10c
+    depth_default: float = 0.22         # ESPN Predictor-only (early college): base bid = fair - 22c
+    front_max_default: float = 0.07     # ESPN Predictor-only: chase up to fair - 15c
+    depth_soccer: float = 0.15          # Soccer 1X2 (DK-anchored): base bid = fair - 15c
+    front_max_soccer: float = 0.05      # Soccer 1X2 (DK-anchored): chase up to fair - 10c
+    take_depth_dk: float = 0.12         # active TAKE discount with DraftKings odds
+    take_depth_pred: float = 0.20       # active TAKE discount with ESPN Predictor only
     enable_take: bool = True            # enable active IOC TAKE
     min_price: float = 0.02             # floor for side buy price (YES px or NO px)
     max_price: float = 0.95             # ceiling for side buy price
@@ -419,8 +421,12 @@ def decide_market(
             actions.append(Action("cancel", market_key, reason, order=o))
         bot_buy_no = []
 
-    depth = cfg.depth_soccer if is_soccer else cfg.depth_default
-    front = cfg.front_max_soccer if is_soccer else cfg.front_max_default
+    if is_soccer:
+        depth, front = cfg.depth_soccer, cfg.front_max_soccer
+    elif fair.source == "dk":
+        depth, front = cfg.depth_dk, cfg.front_max_dk
+    else:
+        depth, front = cfg.depth_default, cfg.front_max_default
     pos_usd = game_pos_usd if game_pos_usd is not None else _pos_cost(pos, clean_bk)
     avail_bp = buying_power
     my_yes_px: float | None = None
@@ -522,8 +528,8 @@ def decide_market(
             and cap_yes >= cfg.min_price - 1e-9
         ):
             rem_cap = cfg.max_market_notional - pos_usd
-            budget = min(cfg.slice_notional, rem_cap)
-            if rem_cap >= 1.0 and avail_bp >= budget - 1e-6:
+            budget = min(cfg.slice_notional, rem_cap, max(0.0, avail_bp - 0.05))
+            if rem_cap >= 1.0 and budget >= 2.0:
                 target = base_yes
                 step_up = False
                 if bid is not None and bid >= base_yes - 1e-9:
@@ -641,8 +647,8 @@ def decide_market(
             and cap_no >= cfg.min_price - 1e-9
         ):
             rem_cap = cfg.max_market_notional - pos_usd
-            budget = min(cfg.slice_notional, rem_cap)
-            if rem_cap >= 1.0 and avail_bp >= budget - 1e-6:
+            budget = min(cfg.slice_notional, rem_cap, max(0.0, avail_bp - 0.05))
+            if rem_cap >= 1.0 and budget >= 2.0:
                 comp_no = round(1.0 - ask, 2) if ask is not None else None
                 target_no = base_no
                 step_up = False
