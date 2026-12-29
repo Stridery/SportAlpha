@@ -12,6 +12,8 @@ from .exec_types import Book, OpenOrder, Position, taker_fee
 BOT_CID_PREFIX = "sa-"
 BOT_CID_YES = "sa-y-"
 BOT_CID_NO = "sa-n-"
+BOT_CID_SELL_YES = "sa-sy-"
+BOT_CID_SELL_NO = "sa-sn-"
 # Kalshi occurrence_datetime / expected_expiration_time is exact kickoff + 3h
 # (verified across NBA, CBB, NFL, CFB, EPL; close_time is exact kickoff + 48h).
 KALSHI_END_OFFSET = timedelta(hours=3)
@@ -130,7 +132,11 @@ class KalshiExec:
                 book_side = (o.get("book_side") or "").lower()
                 action = (o.get("action") or "").lower()
                 side_raw = (o.get("side") or "").lower()
-                if cid.startswith(BOT_CID_YES):
+                if cid.startswith(BOT_CID_SELL_YES):
+                    side = "sell_yes"
+                elif cid.startswith(BOT_CID_SELL_NO):
+                    side = "sell_no"
+                elif cid.startswith(BOT_CID_YES):
                     side = "buy_yes"
                 elif cid.startswith(BOT_CID_NO):
                     side = "buy_no"
@@ -307,6 +313,48 @@ class KalshiExec:
 
     def cancel_order(self, order: OpenOrder) -> None:
         kdelete(f"/portfolio/events/orders/{order.order_id}")
+
+    def place_sell_yes(self, ticker: str, price: float, qty: float) -> str:
+        """Passive Maker take-profit: rest a Post-Only reduce-only YES ask at `price`."""
+        cid = f"{BOT_CID_SELL_YES}{uuid.uuid4().hex[:10]}"
+        r = kpost("/portfolio/events/orders", {
+            "ticker": ticker,
+            "client_order_id": cid,
+            "side": "ask",
+            "count": f"{qty:.2f}",
+            "price": f"{price:.4f}",
+            "time_in_force": "good_till_canceled",
+            "post_only": True,
+            "reduce_only": True,
+            "self_trade_prevention_type": "taker_at_cross",
+        })
+        return (r.get("order") or r).get("order_id") or cid
+
+    def place_sell_no(self, ticker: str, yes_bid_price: float, qty: float) -> str:
+        """Passive Maker take-profit for NO position: rest a Post-Only reduce-only YES bid at `yes_bid_price`."""
+        cid = f"{BOT_CID_SELL_NO}{uuid.uuid4().hex[:10]}"
+        r = kpost("/portfolio/events/orders", {
+            "ticker": ticker,
+            "client_order_id": cid,
+            "side": "bid",
+            "count": f"{qty:.2f}",
+            "price": f"{yes_bid_price:.4f}",
+            "time_in_force": "good_till_canceled",
+            "post_only": True,
+            "reduce_only": True,
+            "self_trade_prevention_type": "taker_at_cross",
+        })
+        return (r.get("order") or r).get("order_id") or cid
+
+    def modify_sell(self, order: OpenOrder, new_price: float, new_remaining_qty: float) -> None:
+        total_count = order.filled_qty + new_remaining_qty
+        book_side = "ask" if order.side == "sell_yes" else "bid"
+        kpost(f"/portfolio/events/orders/{order.order_id}/amend", {
+            "ticker": order.market_key,
+            "side": book_side,
+            "count": f"{total_count:.2f}",
+            "price": f"{new_price:.4f}",
+        })
 
     def sell_yes_ioc(self, ticker: str, price: float, qty: float) -> str:
         """Close LONG YES position immediately at YES bid `price`."""

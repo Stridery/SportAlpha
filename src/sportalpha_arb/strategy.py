@@ -31,8 +31,8 @@ from .exec_types import Book, OpenOrder, Position, taker_fee
 class StrategyConfig:
     min_spread: float = 0.10            # required clean ask - bid to quote / take
     cancel_spread: float = 0.05         # cancel resting entry buys once spread <= 5c
-    close_spread: float = 0.02          # clean ask - bid <= 2c (profitable) -> IOC close
-    force_exit_hours: float = 1.5       # (manual_window_hours, 1.5h] -> cancel buys & force close
+    close_spread: float = 0.01          # clean ask - bid <= 1c (fully converged, profitable) -> IOC close
+    force_exit_hours: float = 1.5       # (manual_window_hours, 1.5h] -> cancel buys/sells & force close
     manual_window_hours: float = 0.5    # <= 0.5h before kickoff (or live) -> hands-off
     min_open_hours: float = 2.0         # only open brand-new buys / takes > 2h before kickoff
     slice_notional: float = 20.0        # USD per maker buy order slice
@@ -46,6 +46,12 @@ class StrategyConfig:
     take_depth_dk: float = 0.12         # active TAKE discount with DraftKings odds
     take_depth_pred: float = 0.20       # active TAKE discount with ESPN Predictor only
     enable_take: bool = True            # enable active IOC TAKE
+    enable_take_profit: bool = True     # rest passive Post-Only sell orders above ESPN fair
+    sell_markup_pred: float = 0.05      # passive sell >= fair + 5c for ESPN Predictor
+    sell_markup_dk: float = 0.03        # passive sell >= fair + 3c for DraftKings
+    min_tp_profit_pred: float = 0.12    # passive sell >= avg_price + 12c for Predictor
+    min_tp_profit_dk: float = 0.10      # passive sell >= avg_price + 10c for DK
+    sell_reprice_tol: float = 0.03      # only amend resting sell if price shifts >= 3c
     min_price: float = 0.02             # floor for side buy price (YES px or NO px)
     max_price: float = 0.95             # ceiling for side buy price
     min_level_size: float = 1.0         # ignore fractional dust levels < 1 share
@@ -58,7 +64,8 @@ class StrategyConfig:
 
 @dataclass
 class Action:
-    kind: str                           # "place_buy_yes" | "place_buy_no" | "modify_buy" | "cancel" |
+    kind: str                           # "place_buy_yes" | "place_buy_no" | "modify_buy" |
+                                        # "place_sell_yes" | "place_sell_no" | "modify_sell" | "cancel" |
                                         # "sell_yes_ioc" | "sell_no_ioc" | "take_yes_ioc" | "take_no_ioc" | "warn"
     market_key: str
     reason: str
@@ -125,22 +132,27 @@ def decide_exit(
     ask, asz = clean_bk.best_ask(min_sz)
 
     bot_buys = [o for o in open_orders if o.side in ("buy_yes", "buy_no") and o.is_bot]
+    bot_sells = [o for o in open_orders if o.side in ("sell_yes", "sell_no") and o.is_bot]
+    bot_sell_yes_qty = sum(o.remaining_qty for o in bot_sells if o.side == "sell_yes")
+    bot_sell_no_qty = sum(o.remaining_qty for o in bot_sells if o.side == "sell_no")
     has_yes = pos is not None and pos.qty > 1e-6
     has_no = pos is not None and pos.qty < -1e-6
+    yes_close_qty = min(pos.qty, pos.available_qty + bot_sell_yes_qty) if has_yes else 0.0
+    no_close_qty = min(abs(pos.qty), pos.available_qty + bot_sell_no_qty) if has_no else 0.0
 
-    # 1. Force-exit window (0.5h .. 1.5h]: cancel buys & sweep bids/offers with IOC
+    # 1. Force-exit window (0.5h .. 1.5h]: cancel bot buys & resting sells, then sweep with IOC
     in_force_exit = (
         hours_to_kickoff is not None
         and cfg.manual_window_hours < hours_to_kickoff <= cfg.force_exit_hours
     )
     if in_force_exit:
-        for o in bot_buys:
+        for o in bot_buys + bot_sells:
             actions.append(Action("cancel", market_key, "force_exit_window", order=o))
         if not in_ioc_cooldown:
-            if has_yes and pos.available_qty > 1e-6:
+            if has_yes and yes_close_qty > 1e-6:
                 if bid is not None:
                     floor = max(0.01, round(bid - cfg.exit_sweep_slip, 2))
-                    lim, avail = clean_bk.sweep_sell_yes(pos.available_qty, floor)
+                    lim, avail = clean_bk.sweep_sell_yes(yes_close_qty, floor)
                     if lim is not None and avail >= 0.01:
                         actions.append(Action(
                             "sell_yes_ioc", market_key,
@@ -149,11 +161,11 @@ def decide_exit(
                         ))
                 else:
                     actions.append(Action("warn", market_key, "force_exit_pre_kickoff:no_bid",
-                                          qty=pos.available_qty))
-            elif has_no and pos.available_qty > 1e-6:
+                                          qty=yes_close_qty))
+            elif has_no and no_close_qty > 1e-6:
                 if ask is not None:
                     ceil = min(0.99, round(ask + cfg.exit_sweep_slip, 2))
-                    lim, avail = clean_bk.sweep_sell_no(pos.available_qty, ceil)
+                    lim, avail = clean_bk.sweep_sell_no(no_close_qty, ceil)
                     if lim is not None and avail >= 0.01:
                         actions.append(Action(
                             "sell_no_ioc", market_key,
@@ -162,10 +174,10 @@ def decide_exit(
                         ))
                 else:
                     actions.append(Action("warn", market_key, "force_exit_pre_kickoff:no_ask",
-                                          qty=pos.available_qty))
+                                          qty=no_close_qty))
         return actions, True
 
-    # 2. Spread-converged exit (clean spread <= close_spread, default 2c, profitable net of taker fee)
+    # 2. Spread-converged exit (clean spread <= close_spread, default 1c, profitable net of taker fee)
     if (has_yes or has_no) and not in_ioc_cooldown:
         tight_book = (
             bid is not None and ask is not None
@@ -174,32 +186,33 @@ def decide_exit(
         )
         if tight_book and bid is not None and ask is not None:
             spd = ask - bid
-            if has_yes and pos.available_qty > 1e-6:
+            sweep_tol = max(cfg.close_spread, 0.02)
+            if has_yes and yes_close_qty > 1e-6:
                 min_px = (
                     (pos.avg_price + taker_fee(bid) + cfg.min_exit_profit)
                     if pos.avg_price is not None else 0.01
                 )
                 if bid >= min_px - 1e-9:
-                    floor = max(min_px, round(bid - cfg.close_spread, 4))
-                    lim, avail = clean_bk.sweep_sell_yes(pos.available_qty, floor)
+                    floor = max(min_px, round(bid - sweep_tol, 4))
+                    lim, avail = clean_bk.sweep_sell_yes(yes_close_qty, floor)
                     if lim is not None and avail >= 0.01:
                         reason = f"spread_closed({spd:.2f},avg={pos.avg_price or 0:.2f},lim={lim:.2f})"
-                        for o in bot_buys:
+                        for o in bot_buys + bot_sells:
                             actions.append(Action("cancel", market_key, f"exit:{reason}", order=o))
                         actions.append(Action("sell_yes_ioc", market_key, reason, price=lim, qty=avail))
                         return actions, True
-            elif has_no and pos.available_qty > 1e-6:
+            elif has_no and no_close_qty > 1e-6:
                 no_bid = round(1.0 - ask, 4)
                 min_no_px = (
                     (pos.avg_price + taker_fee(no_bid) + cfg.min_exit_profit)
                     if pos.avg_price is not None else 0.01
                 )
                 if no_bid >= min_no_px - 1e-9:
-                    max_yes_ask = min(round(1.0 - min_no_px, 4), round(ask + cfg.close_spread, 4))
-                    lim, avail = clean_bk.sweep_sell_no(pos.available_qty, max_yes_ask)
+                    max_yes_ask = min(round(1.0 - min_no_px, 4), round(ask + sweep_tol, 4))
+                    lim, avail = clean_bk.sweep_sell_no(no_close_qty, max_yes_ask)
                     if lim is not None and avail >= 0.01:
                         reason = f"spread_closed({spd:.2f},no_avg={pos.avg_price or 0:.2f},no_lim={1 - lim:.2f})"
-                        for o in bot_buys:
+                        for o in bot_buys + bot_sells:
                             actions.append(Action("cancel", market_key, f"exit:{reason}", order=o))
                         actions.append(Action("sell_no_ioc", market_key, reason, price=lim, qty=avail))
                         return actions, True
@@ -395,11 +408,25 @@ def decide_market(
 
     bot_buy_yes = [o for o in open_orders if o.side == "buy_yes" and o.is_bot]
     bot_buy_no = [o for o in open_orders if o.side == "buy_no" and o.is_bot]
+    bot_sell_yes = [o for o in open_orders if o.side == "sell_yes" and o.is_bot]
+    bot_sell_no = [o for o in open_orders if o.side == "sell_no" and o.is_bot]
     manual_buy_yes = [o for o in open_orders if o.side == "buy_yes" and not o.is_bot]
     manual_buy_no = [o for o in open_orders if o.side == "buy_no" and not o.is_bot]
+    manual_sell_yes_qty = sum(o.remaining_qty for o in open_orders if o.side == "sell_yes" and not o.is_bot)
+    manual_sell_no_qty = sum(o.remaining_qty for o in open_orders if o.side == "sell_no" and not o.is_bot)
 
     has_yes = pos is not None and pos.qty > 1e-6
     has_no = pos is not None and pos.qty < -1e-6
+
+    # Clean up orphan passive sell orders when flat on that side
+    if not has_yes and bot_sell_yes:
+        for o in bot_sell_yes:
+            actions.append(Action("cancel", market_key, "orphan_sell_yes", order=o))
+        bot_sell_yes = []
+    if not has_no and bot_sell_no:
+        for o in bot_sell_no:
+            actions.append(Action("cancel", market_key, "orphan_sell_no", order=o))
+        bot_sell_no = []
 
     # Strict ESPN Anchor check: no valid fair -> cancel bot entries and stop
     if fair is None or fair.jump_blocked:
@@ -669,5 +696,84 @@ def decide_market(
                             price=target_yes_ask, qty=float(qty),
                             step_up_side=("no" if step_up else None),
                         ))
+
+    # ------------------------------------------------- 5. Passive Maker Take-Profit Sell (above ESPN fair)
+    if cfg.enable_take_profit and (has_yes or has_no):
+        sell_markup = cfg.sell_markup_dk if fair.source == "dk" else cfg.sell_markup_pred
+        min_tp_prof = cfg.min_tp_profit_dk if fair.source == "dk" else cfg.min_tp_profit_pred
+
+        if has_yes:
+            f_yes = fair.prob_yes
+            floor_fair = _ceil_cent(f_yes + sell_markup)
+            floor_cost = _ceil_cent(pos.avg_price + min_tp_prof) if pos.avg_price is not None else 0.01
+            tp_px = max(floor_fair, floor_cost)
+            if bid is not None and tp_px <= bid + 1e-9:
+                tp_px = round(bid + 0.01, 2)
+            tp_px = min(0.99, tp_px)
+            tp_valid = (tp_px >= floor_cost - 1e-9) and (bid is None or tp_px > bid + 1e-9)
+            tp_qty = math.floor(max(0.0, pos.qty - manual_sell_yes_qty) * 100 + 1e-6) / 100.0
+
+            if bot_sell_yes:
+                ordered = sorted(bot_sell_yes, key=lambda o: o.price)
+                primary = ordered[0]
+                for extra in ordered[1:]:
+                    actions.append(Action("cancel", market_key, "duplicate_sell_yes", order=extra))
+                if not tp_valid or tp_qty < 1.0 - 1e-9:
+                    actions.append(Action("cancel", market_key, "tp_yes_invalid", order=primary))
+                else:
+                    cur_px = round(primary.price, 2)
+                    px_moved = abs(tp_px - cur_px) >= cfg.sell_reprice_tol - 1e-9
+                    qty_moved = abs(tp_qty - primary.remaining_qty) >= 1.0 - 1e-9
+                    cross_risk = (bid is not None and cur_px <= bid + 1e-9)
+                    if px_moved or qty_moved or cross_risk:
+                        actions.append(Action(
+                            "modify_sell", market_key,
+                            f"tp_yes({cur_px:.2f}->{tp_px:.2f},qty={tp_qty:g},fair={f_yes:.2f}[{fair.source}])",
+                            price=tp_px, qty=tp_qty, order=primary,
+                        ))
+            elif tp_valid and tp_qty >= 1.0 - 1e-9:
+                actions.append(Action(
+                    "place_sell_yes", market_key,
+                    f"tp_yes(fair={f_yes:.2f}[{fair.source}],avg={pos.avg_price or 0:.2f})",
+                    price=tp_px, qty=tp_qty,
+                ))
+
+        elif has_no:
+            f_no = 1.0 - fair.prob_yes
+            floor_fair = _ceil_cent(f_no + sell_markup)
+            floor_cost = _ceil_cent(pos.avg_price + min_tp_prof) if pos.avg_price is not None else 0.01
+            tp_no_px = min(0.99, max(floor_fair, floor_cost))
+            tp_yes_bid = round(1.0 - tp_no_px, 2)
+            if ask is not None and tp_yes_bid >= ask - 1e-9:
+                tp_yes_bid = round(ask - 0.01, 2)
+            tp_yes_bid = max(0.01, tp_yes_bid)
+            eff_no_px = round(1.0 - tp_yes_bid, 2)
+            tp_valid = (eff_no_px >= floor_cost - 1e-9) and (ask is None or tp_yes_bid < ask - 1e-9)
+            tp_qty = math.floor(max(0.0, abs(pos.qty) - manual_sell_no_qty) * 100 + 1e-6) / 100.0
+
+            if bot_sell_no:
+                ordered = sorted(bot_sell_no, key=lambda o: -o.price)
+                primary = ordered[0]
+                for extra in ordered[1:]:
+                    actions.append(Action("cancel", market_key, "duplicate_sell_no", order=extra))
+                if not tp_valid or tp_qty < 1.0 - 1e-9:
+                    actions.append(Action("cancel", market_key, "tp_no_invalid", order=primary))
+                else:
+                    cur_yes_bid = round(primary.price, 2)
+                    px_moved = abs(tp_yes_bid - cur_yes_bid) >= cfg.sell_reprice_tol - 1e-9
+                    qty_moved = abs(tp_qty - primary.remaining_qty) >= 1.0 - 1e-9
+                    cross_risk = (ask is not None and cur_yes_bid >= ask - 1e-9)
+                    if px_moved or qty_moved or cross_risk:
+                        actions.append(Action(
+                            "modify_sell", market_key,
+                            f"tp_no({1 - cur_yes_bid:.2f}->{eff_no_px:.2f},qty={tp_qty:g},fair_no={f_no:.2f}[{fair.source}])",
+                            price=tp_yes_bid, qty=tp_qty, order=primary,
+                        ))
+            elif tp_valid and tp_qty >= 1.0 - 1e-9:
+                actions.append(Action(
+                    "place_sell_no", market_key,
+                    f"tp_no(fair_no={f_no:.2f}[{fair.source}],no_avg={pos.avg_price or 0:.2f})",
+                    price=tp_yes_bid, qty=tp_qty,
+                ))
 
     return actions

@@ -223,6 +223,46 @@ class PolyExec:
             "marketSlug": order.market_key,
         }))
 
+    def place_sell_yes(self, slug: str, price: float, qty: float) -> str:
+        """Passive Maker take-profit: rest a Post-Only SELL_LONG order at YES price `price`."""
+        q = int(qty) if float(qty).is_integer() else round(qty, 4)
+        r = poly_rest.scall(lambda: self.cli.orders.create({
+            "marketSlug": slug,
+            "intent": "ORDER_INTENT_SELL_LONG",
+            "type": "ORDER_TYPE_LIMIT",
+            "price": {"value": f"{price:.2f}", "currency": "USD"},
+            "quantity": q,
+            "tif": "TIME_IN_FORCE_GOOD_TILL_CANCEL",
+            "participateDontInitiate": True,
+            "manualOrderIndicator": "MANUAL_ORDER_INDICATOR_AUTOMATIC",
+        }))
+        return (r or {}).get("id") or ""
+
+    def place_sell_no(self, slug: str, yes_bid_price: float, qty: float) -> str:
+        """Passive Maker take-profit for NO position: rest a Post-Only SELL_SHORT at YES bid `yes_bid_price`."""
+        q = int(qty) if float(qty).is_integer() else round(qty, 4)
+        r = poly_rest.scall(lambda: self.cli.orders.create({
+            "marketSlug": slug,
+            "intent": "ORDER_INTENT_SELL_SHORT",
+            "type": "ORDER_TYPE_LIMIT",
+            "price": {"value": f"{yes_bid_price:.2f}", "currency": "USD"},
+            "quantity": q,
+            "tif": "TIME_IN_FORCE_GOOD_TILL_CANCEL",
+            "participateDontInitiate": True,
+            "manualOrderIndicator": "MANUAL_ORDER_INDICATOR_AUTOMATIC",
+        }))
+        return (r or {}).get("id") or ""
+
+    def modify_sell(self, order: OpenOrder, new_price: float, new_remaining_qty: float) -> None:
+        q = int(new_remaining_qty) if float(new_remaining_qty).is_integer() else round(new_remaining_qty, 4)
+        poly_rest.scall(lambda: self.cli.orders.modify(order.order_id, {
+            "marketSlug": order.market_key,
+            "price": {"value": f"{new_price:.2f}", "currency": "USD"},
+            "quantity": q,
+            "tif": "TIME_IN_FORCE_GOOD_TILL_CANCEL",
+            "participateDontInitiate": True,
+        }))
+
     def sell_yes_ioc(self, slug: str, price: float, qty: float) -> str:
         """Close LONG YES position immediately at YES bid `price`."""
         q = int(qty) if float(qty).is_integer() else round(qty, 4)

@@ -22,6 +22,7 @@ Loops:
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 import fcntl
 import os
 import signal
@@ -244,6 +245,25 @@ def _execute_action(ex, act: Action, dry_run: bool) -> bool:
              f"(no_px={no_px:.2f}) qty={act.qty:g} (${no_px * act.qty:.2f}) ({act.reason})")
         if not dry_run:
             ex.place_buy_no(act.market_key, act.price, act.qty)
+        return True
+    if act.kind == "place_sell_yes":
+        _log(f"{tag}{ex.venue} PLACE_SELL_YES {act.market_key} px={act.price:.2f} "
+             f"qty={act.qty:g} (${act.price * act.qty:.2f}) ({act.reason})")
+        if not dry_run:
+            ex.place_sell_yes(act.market_key, act.price, act.qty)
+        return True
+    if act.kind == "place_sell_no":
+        no_px = round(1.0 - act.price, 4)
+        _log(f"{tag}{ex.venue} PLACE_SELL_NO {act.market_key} yes_bid={act.price:.2f} "
+             f"(no_px={no_px:.2f}) qty={act.qty:g} (${no_px * act.qty:.2f}) ({act.reason})")
+        if not dry_run:
+            ex.place_sell_no(act.market_key, act.price, act.qty)
+        return True
+    if act.kind == "modify_sell" and act.order is not None:
+        _log(f"{tag}{ex.venue} MODIFY_{act.order.side.upper()} {act.market_key} id={act.order.order_id[:10]} "
+             f"px={act.price:.2f} qty={act.qty:g} ({act.reason})")
+        if not dry_run:
+            ex.modify_sell(act.order, act.price, act.qty)
         return True
     return False
 
@@ -505,10 +525,15 @@ def _run_venue_tick(
         )
         if handled:
             handled_keys.add(key)
+        canceled_sell = False
         for act in actions:
             try:
+                if act.kind in ("sell_yes_ioc", "sell_no_ioc") and canceled_sell and not dry_run:
+                    time.sleep(0.25)  # brief settle so exchange unlocks shares from canceled resting sell
                 if _execute_action(ex, act, dry_run):
                     n_actions += 1
+                    if act.kind == "cancel" and act.order and act.order.side in ("sell_yes", "sell_no"):
+                        canceled_sell = True
                     if act.kind in ("sell_yes_ioc", "sell_no_ioc"):
                         ioc_cooldown[(ex.venue, key)] = time.monotonic()
             except Exception as e:  # noqa: BLE001
@@ -602,14 +627,16 @@ def main():
     ap.add_argument("--venue", choices=["kalshi", "poly", "both"], default="both")
     ap.add_argument("--dry-run", action="store_true", help="log intended actions without placing/canceling orders")
     ap.add_argument("--once", action="store_true", help="run a single full discovery + quote cycle and exit")
-    ap.add_argument("--fast-interval", type=int, default=10, help="fast EXIT/TAKE loop seconds (default 10s)")
-    ap.add_argument("--interval", type=int, default=60, help="full quote cycle seconds (default 60s)")
+    ap.add_argument("--fast-interval", type=int, default=30, help="fast EXIT/TAKE loop seconds (default 30s)")
+    ap.add_argument("--interval", type=int, default=120, help="full quote cycle seconds (default 120s)")
     ap.add_argument("--scan-interval", type=int, default=1800, help="full discovery & ESPN scan seconds (default 1800s)")
-    ap.add_argument("--slice-notional", type=float, default=20.0, help="USD per maker buy order slice (default 20)")
-    ap.add_argument("--max-market-notional", type=float, default=50.0, help="max USD position per market/game (default 50)")
+    ap.add_argument("--slice-notional", type=float, default=20.0, help="USD per maker buy order slice on Poly (default 20)")
+    ap.add_argument("--max-market-notional", type=float, default=50.0, help="max USD position per market/game on Poly (default 50)")
+    ap.add_argument("--kalshi-slice-notional", type=float, default=5.0, help="USD per maker buy order slice on Kalshi (default 5)")
+    ap.add_argument("--kalshi-max-notional", type=float, default=20.0, help="max USD position per market/game on Kalshi (default 20)")
     ap.add_argument("--min-spread", type=float, default=0.10, help="min clean ask - bid to quote/take (default 0.10)")
     ap.add_argument("--cancel-spread", type=float, default=0.05, help="cancel resting buys once spread <= this (default 0.05)")
-    ap.add_argument("--close-spread", type=float, default=0.02, help="clean ask - bid <= this -> IOC close (default 0.02)")
+    ap.add_argument("--close-spread", type=float, default=0.01, help="clean ask - bid <= this -> cancel sells & IOC close (default 0.01)")
     ap.add_argument("--depth-dk", type=float, default=0.15, help="discount below DraftKings fair for 2-way maker (default 0.15)")
     ap.add_argument("--front-max-dk", type=float, default=0.05, help="max chase closer to DraftKings fair (default 0.05)")
     ap.add_argument("--depth-default", type=float, default=0.22, help="discount below ESPN Predictor fair for 2-way maker (default 0.22)")
@@ -619,6 +646,9 @@ def main():
     ap.add_argument("--take-depth-dk", type=float, default=0.12, help="active TAKE discount with DraftKings odds (default 0.12)")
     ap.add_argument("--take-depth-pred", type=float, default=0.20, help="active TAKE discount with ESPN Predictor only (default 0.20)")
     ap.add_argument("--no-take", action="store_true", help="disable active IOC TAKE")
+    ap.add_argument("--sell-markup-pred", type=float, default=0.05, help="passive TP sell markup above Predictor fair (default 0.05)")
+    ap.add_argument("--sell-markup-dk", type=float, default=0.03, help="passive TP sell markup above DK fair (default 0.03)")
+    ap.add_argument("--no-take-profit", action="store_true", help="disable passive Post-Only take-profit sell orders")
     ap.add_argument("--force-exit-hours", type=float, default=1.5, help="force-close window upper bound in hours (default 1.5)")
     ap.add_argument("--manual-window-hours", type=float, default=0.5, help="<= this many hours before kickoff is hands-off (default 0.5)")
     ap.add_argument("--min-open-hours", type=float, default=2.0, help="min hours before kickoff to open new buys (default 2.0)")
@@ -662,6 +692,9 @@ def main():
         take_depth_dk=args.take_depth_dk,
         take_depth_pred=args.take_depth_pred,
         enable_take=not args.no_take,
+        enable_take_profit=not args.no_take_profit,
+        sell_markup_pred=args.sell_markup_pred,
+        sell_markup_dk=args.sell_markup_dk,
         min_price=args.min_price,
         max_price=args.max_price,
         min_level_size=args.min_level_size,
@@ -683,13 +716,25 @@ def main():
         max_days_ahead=max(1, int(args.max_hours / 24.0) + 1),
     )
 
+    cfgs: dict[str, StrategyConfig] = {
+        "poly": cfg,
+        "kalshi": replace(
+            cfg,
+            slice_notional=args.kalshi_slice_notional,
+            max_market_notional=args.kalshi_max_notional,
+        ),
+    }
+
     mode = "DRY-RUN" if args.dry_run else "LIVE"
     _log(
         f"SportAlpha V2 starting [{mode}] venues={list(execs)} "
         f"fast={args.fast_interval}s quote={args.interval}s scan={args.scan_interval}s "
-        f"slice=${cfg.slice_notional:g} cap=${cfg.max_market_notional:g} "
+        f"poly=${cfgs['poly'].slice_notional:g}/${cfgs['poly'].max_market_notional:g} "
+        f"kalshi=${cfgs['kalshi'].slice_notional:g}/${cfgs['kalshi'].max_market_notional:g} "
         f"depth(dk/pred/soc)={cfg.depth_dk:.2f}/{cfg.depth_default:.2f}/{cfg.depth_soccer:.2f} "
-        f"close<={cfg.close_spread:.2f} take={'ON' if cfg.enable_take else 'OFF'}"
+        f"close<={cfg.close_spread:.2f} tp={'ON' if cfg.enable_take_profit else 'OFF'}"
+        f"(+{cfg.sell_markup_dk:.2f}/+{cfg.sell_markup_pred:.2f}) "
+        f"take={'ON' if cfg.enable_take else 'OFF'}"
         f"({cfg.take_depth_dk:.2f}/{cfg.take_depth_pred:.2f})"
     )
 
@@ -727,7 +772,7 @@ def main():
                 try:
                     _run_venue_tick(
                         ex, candidates[v], fairs[v], kickoffs[v], siblings_map[v],
-                        espn, cfg, ignore, ioc_cooldown, step_up_ts,
+                        espn, cfgs[v], ignore, ioc_cooldown, step_up_ts,
                         dry_run=args.dry_run, fast_only=False,
                     )
                 except Exception as e:  # noqa: BLE001
@@ -740,7 +785,7 @@ def main():
                 try:
                     _run_venue_tick(
                         ex, candidates[v], fairs[v], kickoffs[v], siblings_map[v],
-                        espn, cfg, ignore, ioc_cooldown, step_up_ts,
+                        espn, cfgs[v], ignore, ioc_cooldown, step_up_ts,
                         dry_run=args.dry_run, fast_only=True,
                     )
                 except Exception as e:  # noqa: BLE001
