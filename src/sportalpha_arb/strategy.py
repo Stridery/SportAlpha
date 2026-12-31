@@ -122,8 +122,17 @@ def decide_exit(
     """
     actions: list[Action] = []
 
-    # 0. Manual live-bet window (<= 0.5h) or unknown kickoff: fail-safe hands-off
-    if hours_to_kickoff is None or hours_to_kickoff <= cfg.manual_window_hours:
+    # 0. Unknown kickoff -> fail-safe hands-off on everything
+    if hours_to_kickoff is None:
+        return actions, True
+
+    bot_buys = [o for o in open_orders if o.side in ("buy_yes", "buy_no") and o.is_bot]
+
+    # 0b. Manual live-bet window (<= 0.5h): NEVER touch positions or manual orders,
+    #     but still cancel any lingering bot resting buy orders so they never fill live!
+    if hours_to_kickoff <= cfg.manual_window_hours:
+        for o in bot_buys:
+            actions.append(Action("cancel", market_key, "manual_window_cancel_bot_buy", order=o))
         return actions, True
 
     clean_bk = book.without_orders(open_orders)
@@ -131,7 +140,6 @@ def decide_exit(
     bid, bsz = clean_bk.best_bid(min_sz)
     ask, asz = clean_bk.best_ask(min_sz)
 
-    bot_buys = [o for o in open_orders if o.side in ("buy_yes", "buy_no") and o.is_bot]
     bot_sells = [o for o in open_orders if o.side in ("sell_yes", "sell_no") and o.is_bot]
     bot_sell_yes_qty = sum(o.remaining_qty for o in bot_sells if o.side == "sell_yes")
     bot_sell_no_qty = sum(o.remaining_qty for o in bot_sells if o.side == "sell_no")

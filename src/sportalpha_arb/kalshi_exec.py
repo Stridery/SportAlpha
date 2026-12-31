@@ -81,8 +81,10 @@ class KalshiExec:
         if cur >= needed_usd + 0.05:
             return dest
 
-        # Target a small fee cushion (+$0.50) so fee rounding never trips insufficient_balance
-        shortfall = (needed_usd + 0.50) - cur
+        # Keep a $25 working float on active shards (capped by donor cash) so one $5 fill
+        # doesn't wipe out all other resting orders on the same shard.
+        target = max(needed_usd + 0.50, 25.0)
+        shortfall = target - cur
         donors = sorted(
             ((s, b) for s, b in self._shard_balances.items() if s != dest and b >= 0.01),
             key=lambda kv: -kv[1],
@@ -312,7 +314,12 @@ class KalshiExec:
             self._shard_balances[shard] = max(0.0, self._shard_balances.get(shard, 0.0) - delta)
 
     def cancel_order(self, order: OpenOrder) -> None:
-        kdelete(f"/portfolio/events/orders/{order.order_id}")
+        # Must pass market_ticker so Kalshi V2 auto-routes cancel to the order's exchange shard
+        # (without it, DELETE routes to shard 0 and returns 404 for shard 1/2/3 orders!).
+        kdelete(
+            f"/portfolio/events/orders/{order.order_id}",
+            f"market_ticker={quote(order.market_key, safe='')}",
+        )
 
     def place_sell_yes(self, ticker: str, price: float, qty: float) -> str:
         """Passive Maker take-profit: rest a Post-Only reduce-only YES ask at `price`."""

@@ -33,9 +33,9 @@ def kpost(path: str, body: dict):
     return kalshi_rest.request_json("POST", f"{KALSHI_API}{path}", body=body, require_auth=True)
 
 
-def kdelete(path: str):
+def kdelete(path: str, query: str = ""):
     """Authenticated DELETE {KALSHI_API}{path}."""
-    return kalshi_rest.request_json("DELETE", f"{KALSHI_API}{path}", require_auth=True)
+    return kalshi_rest.request_json("DELETE", f"{KALSHI_API}{path}", query=query, require_auth=True)
 
 
 def poly_client():
